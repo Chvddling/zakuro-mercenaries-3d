@@ -9,6 +9,7 @@ mod gui;
 mod input;
 mod library;
 mod menus;
+mod mercs3d;
 mod microphone;
 mod present;
 mod pro_controller;
@@ -129,6 +130,9 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         shown: 0,
         spent: Spent::default(),
         paused: false,
+        step_once: false,
+        mercs: None,
+        shown_layout: None,
         fast_forward_key: false,
         fast_forwarding: false,
         focused: true,
@@ -441,6 +445,12 @@ struct App {
     spent: Spent,
     /// stopped w/ F1, w/o the menu
     paused: bool,
+    /// F3 runs one frame while paused
+    step_once: bool,
+    /// Resident Evil: The Mercenaries 3D's extras, while it runs
+    mercs: Option<mercs3d::Mercs>,
+    /// how the screens show right now, the layout or the single screen of a match
+    shown_layout: Option<(zakuro_gpu::ScreenLayout, f32)>,
     /// Tab is held down, for fast forward
     fast_forward_key: bool,
     /// whether the window is in front, for --focus-pad
@@ -552,6 +562,7 @@ impl ApplicationHandler for App {
                 backend.set_top_width(self.active.top_shape.width());
                 backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
                 backend.set_stereo(self.active.stereo());
+                self.shown_layout = None;
                 self.gui = Some(Gui::new(&window));
                 self.window = Some(window);
                 self.backend = Some(backend);
@@ -780,6 +791,8 @@ impl App {
         if !notes.is_empty() {
             self.menus.message = Some(notes.join("\n\n"));
         }
+        let mercs = game.system.title.as_ref().is_some_and(|title| title.program_id() == mercs3d::TITLE_ID);
+        self.mercs = mercs.then(|| mercs3d::Mercs::new(settings::config_dir(), self.data_dir.clone()));
         self.game = Some(game);
         // the new game's cameras see what the settings say, and it plays in the room the player's in
         self.camera = None;
@@ -799,6 +812,7 @@ impl App {
 
     fn back_to_library(&mut self) {
         self.game = None;
+        self.mercs = None;
         self.overlay_corner = None;
         if let Some(room) = &self.room {
             room.playing("");
@@ -858,6 +872,13 @@ impl App {
                     self.paused = !self.paused;
                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
                 }
+                KeyCode::F2 if self.mercs.is_some() => {
+                    if let Some(mercs) = &mut self.mercs {
+                        mercs.panel_open = !mercs.panel_open;
+                    }
+                    return;
+                }
+                KeyCode::F3 if self.paused && self.game.is_some() => self.step_once = true,
                 KeyCode::F9 => self.set_layout(self.active.layout.next()),
                 KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
                 KeyCode::F11 => self.toggle_fullscreen(),
@@ -904,7 +925,8 @@ impl App {
     fn touch(&mut self) {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
-        let (_, bottom) = layout(size.width, size.height, self.layout.screens(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
+        let (screens, top_width) = self.shown();
+        let (_, bottom) = layout(size.width, size.height, screens, self.orientation.screen_orientation(), top_width, self.active.integer_scale);
         // w/ the top screen alone there's nothing to touch
         let Some(bottom) = bottom else {
             self.keyboard.touch(None);
@@ -1036,8 +1058,31 @@ impl App {
         }
     }
 
+    /// how the screens show right now: the layout chosen, or the top screen alone during a Mercenaries match
+    fn shown(&self) -> (zakuro_gpu::ScreenLayout, f32) {
+        let chosen = (self.layout.screens(), self.top_shape.width());
+        match &self.mercs {
+            Some(mercs) if mercs.single_screen_now() => (zakuro_gpu::ScreenLayout::TopOnly, mercs.single_screen_width().unwrap_or(chosen.1)),
+            _ => chosen,
+        }
+    }
+
+    /// gives the presenter the screens' arrangement when it changes, the window keeps its size
+    fn sync_layout(&mut self) {
+        let wanted = self.shown();
+        if self.shown_layout != Some(wanted) {
+            if let Some(backend) = &mut self.backend {
+                backend.set_layout(wanted.0);
+                backend.set_top_width(wanted.1);
+            }
+            self.shown_layout = Some(wanted);
+        }
+    }
+
     /// puts the screens' arrangement and the window scale to use, sizing the window to them
     fn apply_layout(&mut self) {
+        // the single screen of a match goes back on top of it, if it shows
+        self.shown_layout = None;
         if let Some(backend) = &mut self.backend {
             backend.set_top_width(self.active.top_shape.width());
             backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
@@ -1352,7 +1397,15 @@ impl App {
 
         // a game waiting on its keyboard waits for the user, not running
         let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
-        let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
+        // the starting point question holds the game, the controller answers it
+        let asking = self.mercs.as_ref().is_some_and(mercs3d::Mercs::holding);
+        if asking {
+            let buttons = self.gamepads.apply(self.keyboard.state()).buttons;
+            if let (Some(mercs), Some(game)) = (&mut self.mercs, &mut self.game) {
+                mercs.spawn_input(&mut game.system, buttons);
+            }
+        }
+        let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing && !asking;
         // Tab or a controller's right trigger, or the right stick's click while ZR has the trigger, whichever no console button is on
         let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
         let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
@@ -1374,7 +1427,8 @@ impl App {
                 self.next_frame = Instant::now();
             }
         }
-        if playing {
+        let stepping = std::mem::take(&mut self.step_once) && self.paused && !asking;
+        if playing || stepping {
             let start = Instant::now();
             self.emulate();
             self.spent.emulating.add(start.elapsed());
@@ -1403,6 +1457,7 @@ impl App {
         } else {
             self.skipped = 0;
             let start = Instant::now();
+            self.sync_layout();
             self.present(event_loop);
             // the next one a frame later, or right away after falling behind, at the console's rate on average
             self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
@@ -1456,6 +1511,13 @@ impl App {
         }
         game.system.set_input(input);
         let outcome = game.system.run_frame();
+        if let Some(mercs) = &mut self.mercs {
+            for request in mercs.update(&mut game.system) {
+                if let mercs3d::Request::Toast(text) = request {
+                    self.menus.toast = Some((text, Instant::now()));
+                }
+            }
+        }
         // the overlay reads the game the program was built on, not another one its library opened
         let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
         if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
@@ -1674,6 +1736,10 @@ impl App {
 
     /// the menus, and the actions they asked for, done
     fn interface(&mut self, event_loop: &ActiveEventLoop) -> Overlay {
+        // where the screens are, in window pixels, for the Mercenaries overlays
+        let (screens, top_width) = self.shown();
+        let size = self.window.as_ref().map(|window| window.inner_size()).unwrap_or_default();
+        let (top_view, bottom_view) = layout(size.width, size.height, screens, self.orientation.screen_orientation(), top_width, self.active.integer_scale);
         // when the chosen slot was saved to, while the menu shows it
         let saved = self
             .menus
@@ -1701,9 +1767,18 @@ impl App {
             game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
         });
         let corner = self.overlay_corner.clone().filter(|_| game.is_some());
+        let paused = self.paused;
+        let mercs_fps = self.game.as_ref().map_or(0.0, |game| game.fps);
+        let (mercs, mut mercs_system) = (&mut self.mercs, self.game.as_mut().map(|game| &mut game.system));
+        let mut mercs_requests = Vec::new();
         let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
         let mut actions = Vec::new();
         let overlay = gui.frame(window, |ui| {
+            if let Some(mercs) = mercs.as_mut() {
+                let points = ui.ctx().pixels_per_point();
+                let rect = |view: zakuro_gpu::Viewport| egui::Rect::from_min_size(egui::pos2(view.x / points, view.y / points), egui::vec2(view.width / points, view.height / points));
+                mercs_requests = mercs.ui(ui.ctx(), mercs_system.as_deref_mut(), top_view.map(rect), bottom_view.map(rect), mercs_fps, paused);
+            }
             match &game {
                 Some((name, fps, recompiled)) => {
                     actions.extend(menus.game(ui, name, program_id, show_fps.then_some(*fps), *recompiled, fast, jobs, waiting.len(), saved.as_deref()));
@@ -1729,6 +1804,13 @@ impl App {
             menus.message(ui.ctx());
         });
         self.library.changed = false;
+        for request in mercs_requests {
+            match request {
+                mercs3d::Request::Pause(pause) => self.paused = pause,
+                mercs3d::Request::Step => self.step_once = true,
+                mercs3d::Request::Toast(text) => self.menus.toast = Some((text, Instant::now())),
+            }
+        }
         for action in actions {
             self.act(action, event_loop);
         }

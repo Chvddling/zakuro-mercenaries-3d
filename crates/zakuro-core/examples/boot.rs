@@ -215,7 +215,35 @@ fn main() {
         Some((at.parse().ok()?, file.to_owned()))
     });
     let mut frame = first;
+    let mercs_every: Option<u64> = std::env::var("ZAKURO_MERCS_EVERY").ok().and_then(|n| n.parse().ok());
     while frame < frames {
+        if let Some(every) = mercs_every.filter(|every| frame % every == 0) {
+            if let Ok(sixty) = std::env::var("ZAKURO_MERCS_SIXTY") {
+                zakuro_core::mercs3d::set_sixty(&mut system, sixty == "1");
+            }
+            if let Some(choice) = std::env::var("ZAKURO_MERCS_CHOOSE").ok().and_then(|c| c.parse::<usize>().ok()) {
+                if let Some((_, _, points)) = zakuro_core::mercs3d::start_points(&mut system).filter(|(_, _, points)| points.iter().all(|p| !p.used)) {
+                    zakuro_core::mercs3d::choose_start_point(&mut system, &points, choice);
+                    println!("frame {frame} chose point {choice}");
+                }
+            }
+            if std::env::var_os("ZAKURO_MERCS_STEP").is_some() {
+                println!("frame {frame} step {:?} timer {:?} sixty {}", zakuro_core::mercs3d::delta_step(&mut system), zakuro_core::mercs3d::match_timer(&mut system), zakuro_core::mercs3d::is_sixty(&mut system));
+            }
+            if std::env::var_os("ZAKURO_MERCS_START").is_some() {
+                println!("player {:?}", zakuro_core::mercs3d::player_position(&mut system));
+                println!("frame {frame} screen {:?} start {:?}", zakuro_core::mercs3d::screen(&mut system), zakuro_core::mercs3d::start_points(&mut system).map(|(id, at, points)| (id, at, points.iter().map(|p| p.used).collect::<Vec<_>>())));
+            } else {
+            match std::env::var("ZAKURO_MERCS_TRACE") {
+                Ok(class) => {
+                    for enemy in zakuro_core::mercs3d::enemies(&mut system).iter().filter(|enemy| enemy.class.contains(&class)) {
+                        println!("frame {frame} {:08X} {} pos {:.1} {:.1} {:.1} state {:?} {} prev {:?}", enemy.object, enemy.class, enemy.position[0], enemy.position[1], enemy.position[2], enemy.state, enemy.state_name, enemy.previous);
+                    }
+                }
+                Err(_) => print!("frame {frame}:\n{}", zakuro_core::mercs3d::probe_state_managers(&mut system)),
+            }
+            }
+        }
         if enhance_off_at == Some(frame) {
             for cheat in system.cheats.iter_mut().filter(|cheat| cheat.builtin && cheat.enabled) {
                 cheat.enabled = false;

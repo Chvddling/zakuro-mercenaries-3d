@@ -11,6 +11,7 @@ pub mod spin;
 pub mod kernel;
 pub mod loader;
 pub mod memory;
+pub mod mercs3d;
 pub mod microphone;
 pub mod mods;
 pub mod replay;

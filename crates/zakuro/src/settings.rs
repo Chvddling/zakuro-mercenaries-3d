@@ -732,6 +732,11 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
+/// the folder the settings live in, for other settings files beside them
+pub fn config_dir() -> Option<PathBuf> {
+    path().and_then(|path| path.parent().map(Path::to_path_buf))
+}
+
 /// the system's place for a program's settings
 fn path() -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
