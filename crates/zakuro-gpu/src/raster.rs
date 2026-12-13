@@ -844,6 +844,10 @@ pub(crate) fn hand_out<M: GpuMemory>(
     if vertex_count < HAND_OUT_FROM || vertex_count > 0x1_0000 {
         return None;
     }
+    // a geometry shader's registers carry over from one draw to the next, so its draws run in order on the walk
+    if registers[REG_GEOSTAGE_CONFIG] & 0x3 == 2 {
+        return None;
+    }
     let writes = memory.writes();
     let scratch = resources.scratch.get_or_insert_with(Box::default);
     read_indices(registers, memory, scratch, indexed);
@@ -1199,12 +1203,10 @@ fn geometry_stage(
         invocations.push(map_inputs(registers, REG_GS_BLOCK, &pending[..per_invocation]));
         pending.clear();
     }
-    // many primitives go over threads, like many vertices do
-    let emitted: Vec<Vec<_>> = if invocations.len() < PARALLEL_VERTICES / 4 {
-        shader::run_geometry_many(unit, &invocations)
-    } else {
-        invocations.par_chunks(PARALLEL_CHUNK / 4).flat_map_iter(|chunk| shader::run_geometry_many(unit, chunk)).collect()
-    };
+    // one invocation after the other on one unit, like the console: a program can keep what an invocation
+    // worked out in its registers for the next ones, Resident Evil: The Mercenaries 3D sends a draw's
+    // projection first and keeps it in r10 to r15 for the sprites after it (its menu backgrounds)
+    let emitted = shader::run_geometry_sequential(unit, &invocations);
 
     let plan = VertexPlan::new(map, output_mask);
     let mut vertices = Vec::new();

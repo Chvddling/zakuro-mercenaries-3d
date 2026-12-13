@@ -60,6 +60,9 @@ pub struct ShaderUnit {
     decoded_before: zakuro_common::hash::IntMap<u64, Arc<Program>>,
     /// the runs of words the unit's fingerprint last went over, and their hashes
     hashed: Option<Box<Hashed>>,
+    /// the registers a geometry shader program left behind, which the next invocation starts from, in the same
+    /// draw or a later one, the way the console's unit keeps them
+    carried: Carried,
 }
 
 #[derive(Clone)]
@@ -108,6 +111,7 @@ impl ShaderUnit {
             decoded: None,
             decoded_before: Default::default(),
             hashed: None,
+            carried: Carried::default(),
         }
     }
 
@@ -208,6 +212,7 @@ impl ShaderUnit {
             decoded: self.decoded.clone(),
             decoded_before: Default::default(),
             hashed: None,
+            carried: self.carried.share(),
         }
     }
 
@@ -357,6 +362,36 @@ impl ShaderUnit {
             self.decoded.as_ref().map(|program| program.fingerprint),
             decoded_before,
         )
+    }
+}
+
+/// the temporary, address and condition registers a geometry shader unit holds between invocations
+#[derive(Clone, Copy)]
+struct Registers {
+    temp: [Vec4; TEMP_REGISTERS],
+    address: [i32; 3],
+    condition: [bool; 2],
+}
+
+/// a unit's carried registers, none until a geometry shader has run on it
+#[derive(Default)]
+struct Carried(Arc<std::sync::Mutex<Option<Registers>>>);
+
+impl Carried {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Registers>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// the same registers, for a copy that draws in the unit's place on another thread
+    fn share(&self) -> Carried {
+        Carried(self.0.clone())
+    }
+}
+
+/// a clone gets registers of its own, what it runs (like drawing ahead to look) leaves the unit's alone
+impl Clone for Carried {
+    fn clone(&self) -> Carried {
+        Carried(Arc::new(std::sync::Mutex::new(*self.lock())))
     }
 }
 
@@ -702,6 +737,38 @@ pub fn run(unit: &ShaderUnit, state: &mut ShaderState) {
 
 /// runs a geometry shader over lots of primitives' inputs, a batch of them at a time,
 /// giving each one's triangles in order, what running it on each would give
+/// runs the geometry shader over each invocation in turn, on one unit like the console has: its temporary,
+/// address and condition registers carry over from one invocation to the next and from one draw to the next,
+/// which programs that take a primitive's setup and its vertices in separate invocations count on
+pub fn run_geometry_sequential(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Vec<Vec<batch::Triangle>> {
+    let decoded;
+    let program = match &unit.decoded {
+        Some(program) => program.as_ref(),
+        None => {
+            decoded = Program::decode(unit);
+            &decoded
+        }
+    };
+    let mut carried = unit.carried.lock();
+    let mut state = ShaderState::new();
+    state.reset();
+    if let Some(registers) = *carried {
+        state.temp = registers.temp;
+        state.address = registers.address;
+        state.condition = registers.condition;
+    }
+    let mut emitter = Emitter::default();
+    let mut triangles = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        state.input = *input;
+        state.blocks.clear();
+        execute_from_state(unit, program, &mut state, Some(&mut emitter));
+        triangles.push(std::mem::take(&mut emitter.triangles));
+    }
+    *carried = Some(Registers { temp: state.temp, address: state.address, condition: state.condition });
+    triangles
+}
+
 pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Vec<Vec<batch::Triangle>> {
     let decoded;
     let program = match &unit.decoded {
@@ -752,8 +819,13 @@ pub fn run_geometry(unit: &ShaderUnit, state: &mut ShaderState, emitter: &mut Em
     }
 }
 
-fn execute(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, mut emitter: Option<&mut Emitter>) {
+fn execute(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, emitter: Option<&mut Emitter>) {
     state.reset();
+    execute_from_state(unit, program, state, emitter);
+}
+
+/// runs the program from the state as it is, registers and all, which a geometry shader unit keeps between invocations
+fn execute_from_state(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, mut emitter: Option<&mut Emitter>) {
     // debugging aid, `RUST_LOG=zakuro_gpu::shader::nan=trace` reports the first instruction of each run whose
     // result is NaN, w/ its operands
     let trace_nan = log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace);
