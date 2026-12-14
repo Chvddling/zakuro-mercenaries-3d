@@ -233,6 +233,7 @@ fn main() {
     let mut mercs_states: std::collections::HashMap<u32, Option<u32>> = std::collections::HashMap::new();
     let mercs_changes = std::env::var_os("ZAKURO_MERCS_CHANGES").is_some();
     let mut frame = first;
+    let mut re5_look = zakuro_core::mercs3d::controls::Re5Look::default();
     let mercs_every: Option<u64> = std::env::var("ZAKURO_MERCS_EVERY").ok().and_then(|n| n.parse().ok());
     while frame < frames {
         // ZAKURO_MERCS_CAMSET=fov,distance,aim fov,aim distance,first person fov writes the camera each frame
@@ -469,6 +470,22 @@ fn main() {
         mic_frame.store(frame, std::sync::atomic::Ordering::Relaxed);
         let frame_start = std::time::Instant::now();
         let faults = system.memory.fault_summary().len();
+        // ZAKURO_MERCS_RE5LOOK=1: the frontend's RE5 look around and aim start, from the scripted C-stick and R
+        if std::env::var_os("ZAKURO_MERCS_RE5LOOK").is_some() {
+            let input = system.services.hid.input.clone();
+            let game_aiming = zakuro_core::mercs3d::controls::player_now(&mut system).is_some_and(|player| player.aiming());
+            let settings = zakuro_core::mercs3d::controls::LookSettings {
+                sideways_degrees: 60.0,
+                vertical_degrees: 36.0,
+                snappiness: std::env::var("ZAKURO_MERCS_SNAP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.35),
+                invert_x: false,
+                invert_y: false,
+            };
+            re5_look.step(&mut system, (input.c_stick_x, input.c_stick_y), input.buttons.contains(PadState::R), game_aiming, &settings);
+            if std::env::var_os("ZAKURO_MERCS_LOOKLOG").is_some() {
+                println!("look {frame} {:.4} {:.4} {}", re5_look.angles.0, re5_look.angles.1, zakuro_core::mercs3d::controls::probe_camera(&mut system));
+            }
+        }
         outcome = system.run_frame();
         executed = frame + 1;
         betweens += system.shows_between() as u64;

@@ -256,8 +256,8 @@ pub struct Mercs {
     aim: (f32, f32),
     /// RE5 aiming's speed up while the stick's held all the way, 0 to 1
     turbo: f32,
-    /// the look around angles shown, radians: pitch, yaw
-    look: (f32, f32),
+    /// RE5 style look around
+    look: controls::Re5Look,
     /// the aim speed the game was last given
     applied_aim_speed: Option<f32>,
     /// what the game was last given, to put the game's own back once when a setting goes off
@@ -298,7 +298,7 @@ impl Mercs {
             running: 0.0,
             aim: (0.0, 0.0),
             turbo: 0.0,
-            look: (0.0, 0.0),
+            look: controls::Re5Look::default(),
             applied_aim_speed: None,
             applied_camera: false,
             applied_look: false,
@@ -398,27 +398,24 @@ impl Mercs {
             self.applied_aim_speed = Some(aim_speed);
         }
 
-        // RE5's look around (FUN_00848260): past 30% on either axis the stick's place is the view's angle, up to
-        // 60 degrees sideways and 36 up and down, eased there and back when it's let go; never while aiming
+        // RE5's look around and aim start (controls::Re5Look): the stick's place is the view's angle, eased there
+        // and back; when the gun comes up the player turns to where the camera looked
         if settings.right_stick_look && in_match {
             let camera = &self.settings.camera;
-            let pushed = right_x.abs() > 0.3 || right_y.abs() > 0.3;
-            let (x, y) = if pushed && !aiming { (right_x, right_y) } else { (0.0, 0.0) };
-            let x = if settings.invert_look_x { -x } else { x };
-            let y = if settings.invert_look_y { -y } else { y };
-            let target = (-y * camera.look_vertical.to_radians(), -x * camera.look_sideways.to_radians());
-            if aiming {
-                self.look = (0.0, 0.0);
-            } else {
-                // the easing is per 30th of a second, two console frames
-                let ease = 1.0 - (1.0 - settings.look_smoothing.clamp(0.02, 1.0)).sqrt();
-                self.look = (self.look.0 + (target.0 - self.look.0) * ease, self.look.1 + (target.1 - self.look.1) * ease);
-            }
-            controls::set_look_angles(system, true, self.look.0, self.look.1);
+            let look = controls::LookSettings {
+                sideways_degrees: camera.look_sideways,
+                vertical_degrees: camera.look_vertical,
+                snappiness: settings.look_smoothing,
+                invert_x: settings.invert_look_x,
+                invert_y: settings.invert_look_y,
+            };
+            let game_aiming = player.is_some_and(|player| player.aiming());
+            // in type B the right stick aims once the gun's up; until then it still looks
+            let stick = (right_x, right_y);
+            self.look.step(system, stick, aim_held, game_aiming, &look);
             self.applied_look = true;
         } else if self.applied_look {
-            self.look = (0.0, 0.0);
-            controls::set_look_angles(system, false, 0.0, 0.0);
+            self.look.stop(system);
             self.applied_look = false;
         }
 

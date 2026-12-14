@@ -303,10 +303,66 @@ pub fn probe_camera(system: &mut crate::System) -> String {
     let Some(camera) = camera(&mut mem, TPS_CAMERA_VTABLE) else { return "no camera".into() };
     let fov = mem.f32(camera + 0x10).unwrap_or(0.0);
     let (Some(eye), Some(target)) = (mem.vec3(camera + 0x18), mem.vec3(camera + 0x38)) else { return String::new() };
-    let _ = target;
-    let player = local_player(&mut mem).and_then(|player| mem.vec3(player + 0x40)).unwrap_or(eye);
+    let (dx, dy, dz) = (target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]);
+    let view_heading = dx.atan2(dz).to_degrees();
+    let view_pitch = (-dy).atan2(dx.hypot(dz)).to_degrees();
+    let player_object = local_player(&mut mem);
+    let facing = player_object.and_then(|p| Some(mem.f32(p + PLAYER_FORWARD_X)?.atan2(mem.f32(p + PLAYER_FORWARD_Z)?).to_degrees()));
+    let aim_pitch = player_object.and_then(|p| mem.f32(p + PLAYER_AIM_PITCH)).map(f32::to_degrees);
+    let player = player_object.and_then(|player| mem.vec3(player + 0x40)).unwrap_or(eye);
     let distance = ((eye[0] - player[0]).powi(2) + (eye[2] - player[2]).powi(2)).sqrt();
     let element = mem.u32(camera + 0x90).unwrap_or(99);
     let look = mem.ptr(camera + 0x48).map(|controller| (mem.f32(controller + 0x1A8).unwrap_or(0.0), mem.f32(controller + 0x1AC).unwrap_or(0.0)));
-    format!("camera fov {fov:.1} flat distance to the player {distance:.1} element {element} look {look:?}")
+    format!("camera fov {fov:.1} flat distance to the player {distance:.1} element {element} look {look:?} view heading {view_heading:.1} pitch(down+) {view_pitch:.1} player facing {facing:?} aim pitch {aim_pitch:?}")
+}
+
+/// the player's forward row (x, z) and aim pitch (radians, negative up), for the camera probe
+const PLAYER_FORWARD_X: u32 = 0x90;
+const PLAYER_FORWARD_Z: u32 = 0x98;
+const PLAYER_AIM_PITCH: u32 = 0xE48;
+
+/// RE5's look around (FUN_00848260) driven from here each console frame. Aiming starting from the camera's
+/// direction (RE5's FUN_00B83BD0) the game does itself: entering its aim state it turns the player to the look
+/// around yaw and takes the look pitch as the aim pitch, reading the controller's angles from the frame before. So
+/// the angles go to 0 the frame the aim button goes down: the game still turns into the old view, and the aiming
+/// camera isn't turned a second time.
+#[derive(Clone, Debug, Default)]
+pub struct Re5Look {
+    /// the angles shown, radians: pitch (down positive), yaw
+    pub angles: (f32, f32),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LookSettings {
+    pub sideways_degrees: f32,
+    pub vertical_degrees: f32,
+    /// how much of the way the view goes each 30th of a second, 1 instant
+    pub snappiness: f32,
+    pub invert_x: bool,
+    pub invert_y: bool,
+}
+
+impl Re5Look {
+    /// `stick` the right stick, `aim_held` the aim button down now, `game_aiming` the game's state (a frame later)
+    pub fn step(&mut self, system: &mut crate::System, stick: (f32, f32), aim_held: bool, game_aiming: bool, settings: &LookSettings) {
+        if aim_held || game_aiming {
+            self.angles = (0.0, 0.0);
+        } else {
+            let (x, y) = stick;
+            let pushed = x.abs() > 0.3 || y.abs() > 0.3;
+            let (x, y) = if pushed { (x, y) } else { (0.0, 0.0) };
+            let x = if settings.invert_x { -x } else { x };
+            let y = if settings.invert_y { -y } else { y };
+            let target = (-y * settings.vertical_degrees.to_radians(), -x * settings.sideways_degrees.to_radians());
+            // per 30th of a second, two console frames
+            let ease = 1.0 - (1.0 - settings.snappiness.clamp(0.02, 1.0)).sqrt();
+            self.angles = (self.angles.0 + (target.0 - self.angles.0) * ease, self.angles.1 + (target.1 - self.angles.1) * ease);
+        }
+        set_look_angles(system, true, self.angles.0, self.angles.1);
+    }
+
+    pub fn stop(&mut self, system: &mut crate::System) {
+        *self = Re5Look::default();
+        set_look_angles(system, false, 0.0, 0.0);
+    }
 }
