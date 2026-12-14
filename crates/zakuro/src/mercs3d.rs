@@ -84,7 +84,7 @@ pub struct ControlSettings {
     pub aim_deadzone: f32,
     /// 0 off, toward 1 the aim follows the stick more slowly
     pub aim_smoothing: f32,
-    /// RE5's controller aiming: 10% deadzone, half speed for fine aim, speeding up while the stick is held all the way
+    /// RE5's controller aiming (on by default): 10% deadzone, half speed for fine aim, speeding up while the stick is held all the way
     pub re5_aim: bool,
     /// RE5 aiming's top speed, degrees a second (the game's own is about 108)
     pub aim_speed: f32,
@@ -102,7 +102,7 @@ impl Default for ControlSettings {
             invert_look_y: false,
             aim_deadzone: 0.15,
             aim_smoothing: 0.0,
-            re5_aim: false,
+            re5_aim: true,
             aim_speed: controls::AIM_DEGREES,
             look_smoothing: 0.35,
         }
