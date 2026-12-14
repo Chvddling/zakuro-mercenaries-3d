@@ -1,6 +1,7 @@
 //! Resident Evil: The Mercenaries 3D (USA, Rev 1) specific help: what the game shows, its enemies,
 //! its starting points. Everything here reads (and in a few places writes) the game's own memory.
 
+pub mod controls;
 pub mod mem;
 
 /// the title these addresses are for
@@ -310,4 +311,130 @@ pub fn match_timer(system: &mut crate::System) -> Option<f32> {
     let mut mem = mem::Mem(system);
     let mission = mem.ptr(S_MISSION)?;
     mem.f32(mission + 0x68).filter(|time| (0.0..=3600.0).contains(time))
+}
+
+/// a research helper: an enemy's state table, each state's class, vtable and first vtable slots
+pub fn probe_states(system: &mut crate::System, object: u32) -> String {
+    let mut mem = mem::Mem(system);
+    let mut text = String::new();
+    let Some(manager) = mem.ptr(object + ENEMY_STATE_MANAGER) else { return text };
+    let (Some(states), Some(count)) = (mem.ptr(manager + 0x30), mem.u32(manager + 0x34)) else { return text };
+    text += &format!("enemy {object:08X} {} vtable {:08X} manager {manager:08X} states {states:08X} count {count}\n", mem.class_name(object).unwrap_or_default(), mem.u32(object).unwrap_or(0));
+    for i in 0..count.min(200) {
+        let Some(state) = mem.ptr(states + i * 4) else { continue };
+        let vtable = mem.u32(state).unwrap_or(0);
+        let slots: Vec<String> = (0..14).map(|s| format!("{:08X}", mem.u32(vtable + s * 4).unwrap_or(0))).collect();
+        let words: Vec<String> = (1..12).map(|w| format!("{:08X}", mem.u32(state + w * 4).unwrap_or(0))).collect();
+        text += &format!("{i:3} {state:08X} {:<34} vt {vtable:08X} [{}] obj [{}]\n", mem.class_name(state).unwrap_or_default(), slots.join(" "), words.join(" "));
+    }
+    text
+}
+
+/// a research helper: the named objects an object points to (or holds) within its first `size` bytes
+pub fn probe_members(system: &mut crate::System, object: u32, size: u32) -> String {
+    let mut mem = mem::Mem(system);
+    let mut text = format!("{object:08X} {}\n", mem.class_name(object).unwrap_or_default());
+    for offset in (4..size).step_by(4) {
+        let Some(word) = mem.u32(object + offset) else { break };
+        // an embedded object: a vtable in .rodata/.data with a getDTI
+        if (0x0081_2000..0x008D_6000).contains(&word) {
+            if let Some(name) = mem.class_name(object + offset) {
+                text += &format!("  +{offset:04X} embedded {name} (vt {word:08X})\n");
+                continue;
+            }
+        }
+        if (0x0800_0000..0x1000_0000).contains(&word) && word != object {
+            if let Some(name) = mem.class_name(word) {
+                text += &format!("  +{offset:04X} -> {word:08X} {name}\n");
+            }
+        }
+    }
+    text
+}
+
+/// a research helper: every enemy in a state of the given id, with its motion frame, the state's progress words
+/// and its stage adjust flags, one line each
+pub fn probe_in_state(system: &mut crate::System, state_id: u32) -> String {
+    let list = enemies(system);
+    let mut mem = mem::Mem(system);
+    let mut text = String::new();
+    for enemy in list.iter().filter(|enemy| enemy.state == Some(state_id)) {
+        let o = enemy.object;
+        let frame = mem.f32(o + 0x2C4).unwrap_or(-1.0);
+        let manager = mem.ptr(o + ENEMY_STATE_MANAGER).unwrap_or(0);
+        let state = mem.ptr(manager + 0x30).and_then(|states| mem.ptr(states + state_id * 4)).unwrap_or(0);
+        let words: Vec<String> = (0x10..0x6C).step_by(4).map(|w| format!("{:.3}", mem.f32(state + w).unwrap_or(f32::NAN))).collect();
+        let adjust = mem.ptr(o + 0xCF8).unwrap_or(0);
+        text += &format!(
+            "{o:08X} {} motion#{:04X} prev {:.2} seq {:08X} pseq {:08X} pos {:.1} {:.1} {:.1} motion {:.2} adj4 {} adj74 {:08X} step {:.2} st[{}]\n",
+            enemy.class, mem.u16(o + 0x27C).unwrap_or(0), mem.f32(o + 0x2C8).unwrap_or(-1.0), mem.u32(o + 0x380).unwrap_or(0), mem.u32(o + 0x390).unwrap_or(0),
+            enemy.position[0], enemy.position[1], enemy.position[2], frame,
+            mem.u8(adjust + 4).unwrap_or(9), mem.u32(adjust + 0x74).unwrap_or(0), mem.f32(o + 0x14).unwrap_or(0.0), words.join(" ")
+        );
+    }
+    text
+}
+
+/// a research helper: words of an object as hex and float
+pub fn probe_words(system: &mut crate::System, object: u32, from: u32, to: u32) -> String {
+    let mut mem = mem::Mem(system);
+    let mut text = String::new();
+    for offset in (from..to).step_by(4) {
+        let word = mem.u32(object + offset).unwrap_or(0);
+        text += &format!("  +{offset:04X} {word:08X} {:.3}\n", f32::from_bits(word));
+    }
+    text
+}
+
+/// the local player's object
+pub fn player_object(system: &mut crate::System) -> Option<u32> {
+    let mut mem = mem::Mem(system);
+    local_player(&mut mem)
+}
+
+/// a research helper: the player's health (+0xCC4, +0xCC8 its shown copy, +0xCCC the most), put back to full;
+/// returns the damage taken since it was full
+pub fn refill_player(system: &mut crate::System) -> Option<f32> {
+    let mut mem = mem::Mem(system);
+    let player = local_player(&mut mem)?;
+    let hp = mem.f32(player + 0xCC4)?;
+    let max = mem.f32(player + 0xCCC)?;
+    use zakuro_cpu::Bus;
+    if hp < max {
+        mem.0.memory.write32(player + 0xCC4, max.to_bits());
+        mem.0.memory.write32(player + 0xCC8, max.to_bits());
+    }
+    // the match clock stays at 2'50" so the match never ends
+    if let Some(mission) = mem.ptr(S_MISSION) {
+        mem.0.memory.write32(mission + 0x68, 170.0f32.to_bits());
+    }
+    Some(max - hp)
+}
+
+/// a research helper: the player's state managers (embedded cCharaStateManager objects) and their current states' names
+pub fn probe_player_states(system: &mut crate::System) -> String {
+    let mut mem = mem::Mem(system);
+    let Some(player) = local_player(&mut mem) else { return String::new() };
+    let mut text = String::new();
+    for offset in (0..0x2000).step_by(4) {
+        if mem.u32(player + offset) == Some(STATE_MANAGER_VTABLE) {
+            let manager = player + offset;
+            let now = mem.u32(manager + 0x3C).unwrap_or(0);
+            let name = mem.ptr(manager + 0x30).and_then(|states| mem.ptr(states + now.min(500) * 4)).and_then(|state| mem.class_name(state)).unwrap_or_default();
+            text += &format!(" +{offset:X}:{now}:{name}");
+        }
+    }
+    text
+}
+
+/// a research helper: the state table of an embedded state manager at object+offset
+pub fn probe_manager_table(system: &mut crate::System, manager: u32) -> String {
+    let mut mem = mem::Mem(system);
+    let mut text = String::new();
+    let (Some(states), Some(count)) = (mem.ptr(manager + 0x30), mem.u32(manager + 0x34)) else { return text };
+    for i in 0..count.min(200) {
+        let state = mem.ptr(states + i * 4).unwrap_or(0);
+        text += &format!("{i:3} {:08X} {}\n", mem.u32(state).unwrap_or(0), mem.class_name(state).unwrap_or_default());
+    }
+    text
 }

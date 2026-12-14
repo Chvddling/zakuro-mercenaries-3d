@@ -42,6 +42,8 @@ bitflags::bitflags! {
         const L = 1 << 9;
         const X = 1 << 10;
         const Y = 1 << 11;
+        /// the dev units' Debug button, retail games never read it; Mercenaries 3D's patched Wesker dash does
+        const DEBUG = 1 << 12;
         /// the New 3DS's and the Circle Pad Pro's, ir:rst reports them (not HID), same places
         const ZL = 1 << 14;
         const ZR = 1 << 15;

@@ -1408,7 +1408,9 @@ impl App {
         let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing && !asking;
         // Tab or a controller's right trigger, or the right stick's click while ZR has the trigger, whichever no console button is on
         let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
-        let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
+        // Mercenaries 3D has R3 for Wesker's dash
+        let candidates: &[gilrs::Button] = if self.mercs.is_some() { &[gilrs::Button::RightTrigger2] } else { &[gilrs::Button::RightTrigger2, gilrs::Button::RightThumb] };
+        let trigger = candidates.iter().copied().find(|&button| free(button));
         let pad = self.focused || !self.options.focus_pad;
         let fast = playing && (self.fast_forward_key || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger))));
         if fast {
@@ -1503,11 +1505,22 @@ impl App {
             Some(replay) => replay.input(game.frame),
             // with --focus-pad, a window in front of the game keeps the controller
             None if self.options.focus_pad && !self.focused => self.keyboard.state(),
-            None => self.gamepads.apply(self.keyboard.state()),
+            None => {
+                let mut input = self.gamepads.apply(self.keyboard.state());
+                // Mercenaries 3D: the right stick's click is Wesker's dash, which the patched game reads off the Debug button
+                if self.mercs.is_some() && self.gamepads.holding(gilrs::Button::RightThumb) {
+                    input.buttons |= zakuro_core::services::hid::PadState::DEBUG;
+                }
+                input
+            }
         };
+        let mut input = input;
         game.frame += 1;
         if let Some(recorder) = &mut game.recorder {
             recorder.record(input);
+        }
+        if let Some(mercs) = &mut self.mercs {
+            mercs.before_frame(&mut game.system, &mut input);
         }
         game.system.set_input(input);
         let outcome = game.system.run_frame();

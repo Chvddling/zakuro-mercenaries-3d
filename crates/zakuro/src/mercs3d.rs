@@ -7,8 +7,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Color32, Pos2, Rect, RichText, Vec2};
 use serde::{Deserialize, Serialize};
-use zakuro_core::mercs3d::{self as game, Dot, Enemy, Screen, StartPoint};
-use zakuro_core::services::hid::PadState;
+use zakuro_core::mercs3d::{self as game, controls, Dot, Enemy, Screen, StartPoint};
+use zakuro_core::services::hid::{InputState, PadState};
 use zakuro_core::System;
 
 pub use game::TITLE_ID;
@@ -63,6 +63,81 @@ pub struct MercsSettings {
     pub stuck_watch: bool,
     /// seconds of game time walking without getting anywhere before an enemy counts as stuck
     pub stuck_seconds: f32,
+    pub controls: ControlSettings,
+    pub camera: CameraSettings,
+    /// enemies animate fully at any distance, not every 2nd to 4th update far away
+    pub full_animation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlSettings {
+    /// RE5's type B: the left trigger aims, the right trigger fires, the right stick aims
+    pub type_b: bool,
+    /// no melee prompts (kicks, suplexes) while the gun's up; needs the melee gate in code.ips
+    pub ignore_melee_aiming: bool,
+    /// the right stick looks around when not aiming, the view going back when it's let go
+    pub right_stick_look: bool,
+    pub invert_look_x: bool,
+    pub invert_look_y: bool,
+    /// radial deadzone on the aiming stick, 0 to 1 of its travel, the rest stretched over the whole range
+    pub aim_deadzone: f32,
+    /// 0 off, toward 1 the aim follows the stick more slowly
+    pub aim_smoothing: f32,
+}
+
+impl Default for ControlSettings {
+    fn default() -> ControlSettings {
+        ControlSettings {
+            type_b: false,
+            ignore_melee_aiming: true,
+            right_stick_look: true,
+            invert_look_x: false,
+            invert_look_y: false,
+            aim_deadzone: 0.15,
+            aim_smoothing: 0.0,
+        }
+    }
+}
+
+/// FOVs in degrees, distances in the game's units (centimeters), behind the player
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraSettings {
+    /// off leaves the game's camera (and the [higher fov] patch) alone
+    pub custom: bool,
+    pub fov_standing: f32,
+    pub fov_moving: f32,
+    pub fov_running: f32,
+    pub fov_aiming: f32,
+    pub fov_first_person: f32,
+    pub distance_standing: f32,
+    pub distance_moving: f32,
+    pub distance_running: f32,
+    pub distance_aiming: f32,
+    /// how far the right stick turns the view, degrees
+    pub look_sideways: f32,
+    pub look_vertical: f32,
+}
+
+impl Default for CameraSettings {
+    /// what the game shows w/ the [higher fov] patch, the FOVs 1.4 times the game's own
+    fn default() -> CameraSettings {
+        CameraSettings {
+            custom: true,
+            fov_standing: 49.0,
+            fov_moving: 49.0,
+            fov_running: 49.0,
+            fov_aiming: 42.0,
+            fov_first_person: 30.0,
+            distance_standing: 120.0,
+            distance_moving: 120.0,
+            distance_running: 120.0,
+            distance_aiming: 70.0,
+            look_sideways: 60.0,
+            look_vertical: 30.0,
+        }
+    }
 }
 
 impl Default for MercsSettings {
@@ -81,6 +156,9 @@ impl Default for MercsSettings {
             ai: false,
             stuck_watch: false,
             stuck_seconds: 4.0,
+            controls: ControlSettings::default(),
+            camera: CameraSettings::default(),
+            full_animation: true,
         }
     }
 }
@@ -160,6 +238,18 @@ pub struct Mercs {
     bottom_pixels: Option<zakuro_core::Screen>,
     /// the frame rate setting the game was last given
     applied_sixty: Option<bool>,
+    /// the player, as of the last frame
+    player_now: Option<controls::PlayerNow>,
+    /// how much the player walks and runs, smoothed: 0 standing to 1 moving, 0 walking to 1 running
+    moving: f32,
+    running: f32,
+    /// the aiming stick, smoothed
+    aim: (f32, f32),
+    /// what the game was last given, to put the game's own back once when a setting goes off
+    applied_camera: bool,
+    applied_look: bool,
+    applied_animation: Option<bool>,
+    applied_melee: Option<bool>,
 }
 
 impl Mercs {
@@ -188,6 +278,14 @@ impl Mercs {
             bottom: None,
             bottom_pixels: None,
             applied_sixty: None,
+            player_now: None,
+            moving: 0.0,
+            running: 0.0,
+            aim: (0.0, 0.0),
+            applied_camera: false,
+            applied_look: false,
+            applied_animation: None,
+            applied_melee: None,
         }
     }
 
@@ -219,6 +317,91 @@ impl Mercs {
         self.timer_start = None;
     }
 
+    /// before each frame: the controller remapped for the game (type B, the aiming stick, R3 for Wesker's dash),
+    /// and the camera, looking around and the other settings written into it. The right stick's click comes in as
+    /// the Debug button, which the patched dash reads
+    pub fn before_frame(&mut self, system: &mut System, input: &mut InputState) {
+        let in_match = self.screen == Screen::Match;
+        let player = if in_match { self.player_now } else { None };
+        let aiming = player.is_some_and(|player| player.aiming());
+        let walk_stick = input.circle_x.hypot(input.circle_y);
+        let (right_x, right_y) = (input.c_stick_x, input.c_stick_y);
+        let settings = self.settings.controls.clone();
+
+        if settings.type_b {
+            if input.buttons.contains(PadState::ZL) {
+                input.buttons |= PadState::R;
+            }
+            if aiming {
+                if input.buttons.contains(PadState::ZR) {
+                    input.buttons |= PadState::Y;
+                }
+                input.circle_x = right_x;
+                input.circle_y = right_y;
+            }
+        }
+        if aiming {
+            let (x, y) = (input.circle_x, input.circle_y);
+            let length = x.hypot(y);
+            let dead = settings.aim_deadzone.clamp(0.0, 0.95);
+            let scaled = if length <= dead { 0.0 } else { ((length - dead) / (1.0 - dead)).min(1.0) };
+            let (x, y) = if length > 0.0 { (x / length * scaled, y / length * scaled) } else { (0.0, 0.0) };
+            // the more smoothing, the less of the way it goes each frame; at 0 it's the stick as is
+            let follow = 1.0 - settings.aim_smoothing.clamp(0.0, 0.95);
+            self.aim = (self.aim.0 + (x - self.aim.0) * follow, self.aim.1 + (y - self.aim.1) * follow);
+            input.circle_x = self.aim.0;
+            input.circle_y = self.aim.1;
+        } else {
+            self.aim = (0.0, 0.0);
+        }
+
+        // looking around w/ the right stick, while not aiming; the game turns the view back when it's let go
+        let look = settings.right_stick_look && in_match && !aiming && !settings_type_b_aim(&settings, aiming);
+        if look {
+            let x = if settings.invert_look_x { -right_x } else { right_x };
+            let y = if settings.invert_look_y { -right_y } else { right_y };
+            controls::set_look(system, x, y);
+            self.applied_look = true;
+        } else if self.applied_look || aiming {
+            controls::set_look(system, 0.0, 0.0);
+            self.applied_look = false;
+        }
+
+        // the camera: standing, moving and running blend into each other
+        let moving = player.is_some_and(|player| player.moving() && walk_stick > 0.3);
+        let running = ((walk_stick - 0.6) / 0.3).clamp(0.0, 1.0);
+        self.moving += (if moving { 1.0 } else { 0.0 } - self.moving) * 0.12;
+        self.running += (if moving { running } else { 0.0 } - self.running) * 0.12;
+        let camera = &self.settings.camera;
+        if camera.custom {
+            let mix = |stand: f32, walk: f32, run: f32| stand + (walk + (run - walk) * self.running - stand) * self.moving;
+            let values = controls::CameraValues {
+                fov: mix(camera.fov_standing, camera.fov_moving, camera.fov_running),
+                distance: mix(camera.distance_standing, camera.distance_moving, camera.distance_running),
+                aim_fov: camera.fov_aiming,
+                aim_distance: camera.distance_aiming,
+                first_person_fov: camera.fov_first_person,
+                look_sideways: camera.look_sideways,
+                look_vertical: camera.look_vertical,
+            };
+            if in_match || !self.applied_camera {
+                self.applied_camera = controls::set_camera(system, &values, true) || self.applied_camera;
+            }
+        } else if self.applied_camera {
+            controls::reset_camera(system);
+            self.applied_camera = false;
+        }
+
+        if self.applied_animation != Some(self.settings.full_animation) || self.frames % 60 == 0 {
+            controls::set_animation_lod(system, self.settings.full_animation);
+            self.applied_animation = Some(self.settings.full_animation);
+        }
+        if self.applied_melee != Some(settings.ignore_melee_aiming) || self.frames % 60 == 0 {
+            controls::set_melee_gate(system, settings.ignore_melee_aiming);
+            self.applied_melee = Some(settings.ignore_melee_aiming);
+        }
+    }
+
     /// after each frame the game ran
     pub fn update(&mut self, system: &mut System) -> Vec<Request> {
         let mut requests = Vec::new();
@@ -227,6 +410,7 @@ impl Mercs {
             self.applied_sixty = Some(self.settings.sixty);
         }
         self.screen = game::screen(system);
+        self.player_now = (self.screen == Screen::Match).then(|| controls::player_now(system)).flatten();
         let now = Instant::now();
         let wall = self.last_update.map_or(0.0, |last| now.duration_since(last).as_secs_f64().min(0.1));
         self.last_update = Some(now);
@@ -592,7 +776,59 @@ impl Mercs {
     fn panel(&mut self, ctx: &egui::Context, system: &mut System, fps: f32, paused: bool, requests: &mut Vec<Request>) {
         let before = self.settings.clone();
         let mut open = true;
+        let melee_gate = controls::has_melee_gate(system);
         egui::Window::new("Mercenaries 3D").open(&mut open).default_width(380.0).show(ctx, |ui| {
+          egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.8).show(ui, |ui| {
+            egui::CollapsingHeader::new("Controls").default_open(true).show(ui, |ui| {
+                let controls = &mut self.settings.controls;
+                ui.checkbox(&mut controls.type_b, "Controller type B (RE5): LT aims, RT fires, right stick aims")
+                    .on_hover_text("While aiming the right stick moves the aim and the left stick does nothing. LB stays strafe, RB still aims too.");
+                ui.add_enabled_ui(melee_gate, |ui| {
+                    ui.checkbox(&mut controls.ignore_melee_aiming, "No melee prompts while aiming");
+                });
+                if !melee_gate {
+                    ui.label(RichText::new("needs the new code.ips and a recompile from the library").weak().size(11.0));
+                }
+                ui.checkbox(&mut controls.right_stick_look, "Right stick looks around (snaps back when let go)");
+                ui.add_enabled_ui(controls.right_stick_look, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut controls.invert_look_x, "invert sideways");
+                        ui.checkbox(&mut controls.invert_look_y, "invert up/down");
+                    });
+                });
+                ui.add(egui::Slider::new(&mut controls.aim_deadzone, 0.0..=0.6).text("aim deadzone"))
+                    .on_hover_text("Of the aiming stick's travel. The controller's own 0.15 deadzone comes first, so below 0.15 the smallest push still jumps a little.");
+                ui.add(egui::Slider::new(&mut controls.aim_smoothing, 0.0..=0.9).text("aim smoothing"))
+                    .on_hover_text("0 is the stick as it is; higher, the aim catches up to the stick more slowly.");
+                ui.label(RichText::new("R3: Wesker's dash (needs the new code.ips)").weak().size(11.0));
+            });
+            egui::CollapsingHeader::new("Camera").default_open(true).show(ui, |ui| {
+                let camera = &mut self.settings.camera;
+                ui.checkbox(&mut camera.custom, "Custom camera").on_hover_text("Off: the game's own camera, with the [higher fov] patch's 1.4 times FOV.");
+                ui.add_enabled_ui(camera.custom, |ui| {
+                    ui.label("Field of view (degrees)");
+                    ui.add(egui::Slider::new(&mut camera.fov_standing, 20.0..=100.0).text("standing"));
+                    ui.add(egui::Slider::new(&mut camera.fov_moving, 20.0..=100.0).text("walking"));
+                    ui.add(egui::Slider::new(&mut camera.fov_running, 20.0..=100.0).text("running"));
+                    ui.add(egui::Slider::new(&mut camera.fov_aiming, 15.0..=100.0).text("aiming"));
+                    ui.add(egui::Slider::new(&mut camera.fov_first_person, 15.0..=100.0).text("aiming in first person"));
+                    ui.label("Distance behind the player");
+                    ui.add(egui::Slider::new(&mut camera.distance_standing, 20.0..=400.0).text("standing"));
+                    ui.add(egui::Slider::new(&mut camera.distance_moving, 20.0..=400.0).text("walking"));
+                    ui.add(egui::Slider::new(&mut camera.distance_running, 20.0..=400.0).text("running"));
+                    ui.add(egui::Slider::new(&mut camera.distance_aiming, 10.0..=300.0).text("aiming"));
+                    ui.label("Looking around with the right stick (degrees)");
+                    ui.add(egui::Slider::new(&mut camera.look_sideways, 10.0..=120.0).text("sideways"));
+                    ui.add(egui::Slider::new(&mut camera.look_vertical, 10.0..=80.0).text("up and down"));
+                    if ui.button("Defaults").clicked() {
+                        *camera = CameraSettings::default();
+                    }
+                });
+            });
+            egui::CollapsingHeader::new("Enemies").default_open(true).show(ui, |ui| {
+                ui.checkbox(&mut self.settings.full_animation, "Full animation at any distance")
+                    .on_hover_text("The game updates far enemies' animation only every 2nd to 4th update to save the 3DS's time.");
+            });
             egui::CollapsingHeader::new("Screens").default_open(true).show(ui, |ui| {
                 ui.checkbox(&mut self.settings.single_screen, "Single screen during a match");
                 ui.add_enabled_ui(self.settings.single_screen, |ui| {
@@ -650,6 +886,7 @@ impl Mercs {
                     }
                 });
             });
+          });
         });
         if !open {
             self.panel_open = false;
@@ -663,6 +900,11 @@ impl Mercs {
             self.save();
         }
     }
+}
+
+/// in type B the right stick aims while aiming, so it doesn't look around then
+fn settings_type_b_aim(settings: &ControlSettings, aiming: bool) -> bool {
+    settings.type_b && aiming
 }
 
 fn region(ui: &mut egui::Ui, name: &str, region: &mut Region) {

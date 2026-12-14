@@ -202,6 +202,22 @@ fn main() {
             Ok(()) => {
                 first = system.frames;
                 println!("loaded the state at frame {first} in {:?}", started.elapsed());
+                // ZAKURO_REPATCH=code.ips puts a newer code patch over the state's copy of the code
+                if let Some(ips) = std::env::var_os("ZAKURO_REPATCH").and_then(|path| std::fs::read(path).ok()) {
+                    let mut at = 5;
+                    while at + 5 <= ips.len() && &ips[at..at + 3] != b"EOF" {
+                        let offset = u32::from_be_bytes([0, ips[at], ips[at + 1], ips[at + 2]]);
+                        let size = usize::from(u16::from_be_bytes([ips[at + 3], ips[at + 4]]));
+                        for (i, &byte) in ips[at + 5..at + 5 + size].iter().enumerate() {
+                            let addr = 0x0010_0000 + offset + i as u32;
+                            let word = system.memory.peek32(addr & !3);
+                            let shift = (addr & 3) * 8;
+                            system.memory.write32_privileged(addr & !3, (word & !(0xFF << shift)) | (u32::from(byte) << shift));
+                        }
+                        at += 5 + size;
+                    }
+                    println!("repatched the code");
+                }
             }
             Err(error) => {
                 eprintln!("could not load {}: {error}", file.to_string_lossy());
@@ -214,9 +230,66 @@ fn main() {
         let (at, file) = spec.split_once(':')?;
         Some((at.parse().ok()?, file.to_owned()))
     });
+    let mut mercs_states: std::collections::HashMap<u32, Option<u32>> = std::collections::HashMap::new();
+    let mercs_changes = std::env::var_os("ZAKURO_MERCS_CHANGES").is_some();
     let mut frame = first;
     let mercs_every: Option<u64> = std::env::var("ZAKURO_MERCS_EVERY").ok().and_then(|n| n.parse().ok());
     while frame < frames {
+        // ZAKURO_MERCS_CAMSET=fov,distance,aim fov,aim distance,first person fov writes the camera each frame
+        if let Ok(spec) = std::env::var("ZAKURO_MERCS_CAMSET") {
+            let v: Vec<f32> = spec.split(',').filter_map(|x| x.parse().ok()).collect();
+            if v.len() >= 5 {
+                let values = zakuro_core::mercs3d::controls::CameraValues { fov: v[0], distance: v[1], aim_fov: v[2], aim_distance: v[3], first_person_fov: v[4], look_sideways: 60.0, look_vertical: 30.0 };
+                zakuro_core::mercs3d::controls::set_camera(&mut system, &values, true);
+            }
+        }
+        // ZAKURO_MERCS_LOOK=from-to:x,y looks around in that frame range
+        if let Some((range, xy)) = std::env::var("ZAKURO_MERCS_LOOK").ok().as_deref().and_then(|s| s.split_once(':')).map(|(a, b)| (a.to_owned(), b.to_owned())) {
+            let (a, b) = range.split_once('-').map(|(a, b)| (a.parse::<u64>().unwrap_or(0), b.parse::<u64>().unwrap_or(0))).unwrap_or((0, 0));
+            let (x, y) = xy.split_once(',').map(|(x, y)| (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0))).unwrap_or((0.0, 0.0));
+            let on = (a..b).contains(&frame);
+            zakuro_core::mercs3d::controls::set_look(&mut system, if on { x } else { 0.0 }, if on { y } else { 0.0 });
+        }
+        // ZAKURO_MERCS_LOD=1 full enemy animation at any distance, ZAKURO_MERCS_MELEE=1 the melee gate on
+        if std::env::var_os("ZAKURO_MERCS_LOD").is_some() { zakuro_core::mercs3d::controls::set_animation_lod(&mut system, true); }
+        if std::env::var_os("ZAKURO_MERCS_MELEE").is_some() { zakuro_core::mercs3d::controls::set_melee_gate(&mut system, true); }
+        // ZAKURO_MERCS_POKE=from-to:addr=float;addr=float|... writes floats each frame in that frame range
+        if let Ok(spec) = std::env::var("ZAKURO_MERCS_POKE") {
+            for part in spec.split('|') {
+                let Some((range, writes)) = part.split_once(':') else { continue };
+                let Some((a, b)) = range.split_once('-') else { continue };
+                let (a, b): (u64, u64) = (a.parse().unwrap_or(0), b.parse().unwrap_or(0));
+                if (a..b).contains(&frame) {
+                    for w in writes.split(';') {
+                        if let Some((addr, value)) = w.split_once('=') {
+                            let addr = u32::from_str_radix(addr.trim_start_matches("0x"), 16).unwrap_or(0);
+                            let value: f32 = value.parse().unwrap_or(0.0);
+                            system.memory.write32_privileged(addr, value.to_bits());
+                        }
+                    }
+                }
+            }
+        }
+        if mercs_changes {
+            if let Ok(sixty) = std::env::var("ZAKURO_MERCS_SIXTY") {
+                if frame % 30 == 0 {
+                    zakuro_core::mercs3d::set_sixty(&mut system, sixty == "1");
+                }
+            }
+            if std::env::var_os("ZAKURO_MERCS_GOD").is_some() {
+                if let Some(damage) = zakuro_core::mercs3d::refill_player(&mut system).filter(|d| *d > 0.0) {
+                    println!("dmg {frame} {damage:.0}");
+                }
+            }
+            let player = zakuro_core::mercs3d::player_position(&mut system).unwrap_or_default();
+            for enemy in zakuro_core::mercs3d::enemies(&mut system) {
+                let before = mercs_states.insert(enemy.object, enemy.state);
+                if before != Some(enemy.state) {
+                    let d = ((enemy.position[0] - player[0]).powi(2) + (enemy.position[2] - player[2]).powi(2)).sqrt();
+                    println!("chg {frame} {:08X} {} {:?} -> {:?} {} pos {:.0} {:.0} {:.0} dist {:.0}", enemy.object, enemy.class, before.flatten(), enemy.state, enemy.state_name, enemy.position[0], enemy.position[1], enemy.position[2], d);
+                }
+            }
+        }
         if let Some(every) = mercs_every.filter(|every| frame % every == 0) {
             if let Ok(sixty) = std::env::var("ZAKURO_MERCS_SIXTY") {
                 zakuro_core::mercs3d::set_sixty(&mut system, sixty == "1");
@@ -226,6 +299,58 @@ fn main() {
                     zakuro_core::mercs3d::choose_start_point(&mut system, &points, choice);
                     println!("frame {frame} chose point {choice}");
                 }
+            }
+            if let Ok(spec) = std::env::var("ZAKURO_MERCS_MEMBERS") {
+                for item in spec.split(',') {
+                    let (object, size) = item.split_once(':').unwrap_or((item, "2000"));
+                    if let (Ok(object), Ok(size)) = (u32::from_str_radix(object, 16), u32::from_str_radix(size, 16)) {
+                        print!("{}", zakuro_core::mercs3d::probe_members(&mut system, object, size));
+                    }
+                }
+            }
+            if let Some(id) = std::env::var("ZAKURO_MERCS_INSTATE").ok().and_then(|o| o.parse::<u32>().ok()) {
+                for line in zakuro_core::mercs3d::probe_in_state(&mut system, id).lines() {
+                    println!("frame {frame} {line}");
+                }
+            }
+            if let Ok(spec) = std::env::var("ZAKURO_MERCS_WORDS") {
+                // object:from:to in hex, object "big" for the fat Majini
+                let parts: Vec<&str> = spec.split(':').collect();
+                let object = if let Some(vt) = parts[0].strip_prefix("vt") {
+                    // the first heap object whose first word is that vtable
+                    let vt = u32::from_str_radix(vt, 16).unwrap_or(0);
+                    let mut found = 0;
+                    let mut buf = vec![0u8; 0x0100_0000];
+                    system.memory.read_bytes(0x0800_0000, &mut buf);
+                    for (i, chunk) in buf.chunks_exact(4).enumerate() {
+                        if u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) == vt { found = 0x0800_0000 + i as u32 * 4; break; }
+                    }
+                    found
+                } else if parts[0] == "pl" {
+                    zakuro_core::mercs3d::player_object(&mut system).unwrap_or(0)
+                } else if parts[0] == "big" {
+                    zakuro_core::mercs3d::enemies(&mut system).iter().find(|e| e.class.contains("Bigman")).map_or(0, |e| e.object)
+                } else { u32::from_str_radix(parts[0], 16).unwrap_or(0) };
+                let (from, to) = (u32::from_str_radix(parts[1], 16).unwrap_or(0), u32::from_str_radix(parts[2], 16).unwrap_or(0));
+                println!("frame {frame} words of {object:08X}");
+                print!("{}", zakuro_core::mercs3d::probe_words(&mut system, object, from, to));
+            }
+            if let Some(object) = std::env::var("ZAKURO_MERCS_STATES").ok().and_then(|o| u32::from_str_radix(&o, 16).ok()) {
+                print!("{}", zakuro_core::mercs3d::probe_states(&mut system, object));
+            }
+            if std::env::var_os("ZAKURO_MERCS_PLAYER_TABLES").is_some() {
+                if let Some(player) = zakuro_core::mercs3d::player_object(&mut system) {
+                    for offset in [0xD68u32, 0x1060] {
+                        println!("table +{offset:X}");
+                        print!("{}", zakuro_core::mercs3d::probe_manager_table(&mut system, player + offset));
+                    }
+                }
+            }
+            if std::env::var_os("ZAKURO_MERCS_CAM").is_some() {
+                println!("frame {frame} {} {:?}", zakuro_core::mercs3d::controls::probe_camera(&mut system), zakuro_core::mercs3d::controls::player_now(&mut system));
+            }
+            if std::env::var_os("ZAKURO_MERCS_PLAYER").is_some() {
+                println!("frame {frame} player{}", zakuro_core::mercs3d::probe_player_states(&mut system));
             }
             if std::env::var_os("ZAKURO_MERCS_STEP").is_some() {
                 println!("frame {frame} step {:?} timer {:?} sixty {}", zakuro_core::mercs3d::delta_step(&mut system), zakuro_core::mercs3d::match_timer(&mut system), zakuro_core::mercs3d::is_sixty(&mut system));
@@ -302,11 +427,13 @@ fn main() {
             let touch = held().find_map(|(.., touch)| *touch);
             // circle pad directions push it all the way
             let axis = |plus: PadState, minus: PadState| buttons.contains(plus) as i8 as f32 - buttons.contains(minus) as i8 as f32;
+            // ZAKURO_CIRCLE_SCALE=0.5 pushes the circle pad half way
+            let scale: f32 = std::env::var("ZAKURO_CIRCLE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
             system.set_input(InputState {
                 buttons,
                 touch,
-                circle_x: axis(PadState::CIRCLE_RIGHT, PadState::CIRCLE_LEFT),
-                circle_y: axis(PadState::CIRCLE_UP, PadState::CIRCLE_DOWN),
+                circle_x: axis(PadState::CIRCLE_RIGHT, PadState::CIRCLE_LEFT) * scale,
+                circle_y: axis(PadState::CIRCLE_UP, PadState::CIRCLE_DOWN) * scale,
                 c_stick_x: axis(PadState::C_STICK_RIGHT, PadState::C_STICK_LEFT),
                 c_stick_y: axis(PadState::C_STICK_UP, PadState::C_STICK_DOWN),
                 ..InputState::default()
