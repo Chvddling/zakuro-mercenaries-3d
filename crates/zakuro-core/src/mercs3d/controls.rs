@@ -13,8 +13,60 @@ pub const FPS_CAMERA_VTABLE: u32 = 0x0089_6508;
 pub const TPS_ELEMENT_VTABLE: u32 = 0x0089_67F4;
 pub const FPS_ELEMENT_VTABLE: u32 = 0x0089_674C;
 
-/// the look around input: a vector the control slots copy each frame (mSurveyAnalog), nothing writes it on a 3DS
-pub const SURVEY_ANALOG: u32 = 0x008B_E588;
+/// NOT to be written: 0x008BE588 is the engine's shared zero 2D vector (55 places compare sticks against it), the
+/// control slots copy it into mSurveyAnalog. Writing it in c12186c turned the player and threw the aim around.
+/// The look around goes through the hook below instead.
+///
+/// the look around hook (code.ips, cave 0x00811F60): FUN_005B25A8 takes the camera controller's look pitch and yaw
+/// (+0x1A8/+0x1AC, radians) from these while the flag isn't 0
+pub const LOOK_HOOK: u32 = 0x0081_1F60;
+pub const LOOK_HOOK_FIRST: u32 = 0xE59F_0010;
+pub const LOOK_CALL: u32 = 0x005B_2754;
+pub const LOOK_CALL_WORD: u32 = 0xEB09_7E01;
+pub const LOOK_FLAG: u32 = 0x0081_1F78;
+pub const LOOK_PITCH: u32 = 0x0081_1F7C;
+pub const LOOK_YAW: u32 = 0x0081_1F80;
+
+/// the aim stick's curve (5 points of in, out): the outputs scale the aim speed linearly
+pub const AIM_CURVE: u32 = 0x008B_6314;
+
+/// the player's aim input (+0xE38) for a circle pad push, measured w/ the curve at 1 (radial, 2026-12-14):
+/// a soft first quarter, and a full push only gives 0.84; aim turns 108 degrees a second at 0.84 at either frame rate
+pub const AIM_RESPONSE: [(f32, f32); 16] = [
+    (0.25, 0.0),
+    (0.30, 0.001),
+    (0.35, 0.004),
+    (0.40, 0.010),
+    (0.45, 0.056),
+    (0.50, 0.093),
+    (0.55, 0.134),
+    (0.60, 0.190),
+    (0.65, 0.248),
+    (0.70, 0.322),
+    (0.75, 0.395),
+    (0.80, 0.488),
+    (0.85, 0.577),
+    (0.90, 0.688),
+    (0.95, 0.793),
+    (1.00, 0.840),
+];
+pub const AIM_FULL: f32 = 0.84;
+/// degrees a second at a full push w/ the curve at 1
+pub const AIM_DEGREES: f32 = 108.3;
+
+/// the circle pad push that gives the aim input `wanted` (0 to AIM_FULL)
+pub fn aim_push_for(wanted: f32) -> f32 {
+    if wanted <= 0.0 {
+        return 0.0;
+    }
+    for pair in AIM_RESPONSE.windows(2) {
+        let ((v0, g0), (v1, g1)) = (pair[0], pair[1]);
+        if wanted <= g1 {
+            return v0 + (v1 - v0) * ((wanted - g0) / (g1 - g0)).clamp(0.0, 1.0);
+        }
+    }
+    1.0
+}
 
 /// the squared distances past which an enemy's animation updates every 2nd, 3rd, 4th update (cSkipModel, FUN_004EC658)
 pub const ANIMATION_LOD: [u32; 3] = [0x004E_C59C, 0x004E_C5A0, 0x004E_C5A4];
@@ -133,10 +185,6 @@ pub fn set_camera(system: &mut crate::System, values: &CameraValues, own_fovs: b
         for (offset, game) in DISTANCE_OFFSETS.iter().zip(MOVE_DISTANCE) {
             write(&mut mem, element + offset, game / MOVE_DISTANCE[1].abs() * values.distance.abs());
         }
-        let limits = [values.look_sideways, values.look_sideways, values.look_vertical, values.look_vertical];
-        for (offset, limit) in SURVEY_OFFSETS.iter().zip(limits) {
-            write(&mut mem, element + offset, limit);
-        }
     }
     for &index in &AIM_ELEMENTS {
         let Some(&element) = tps.get(index as usize) else { continue };
@@ -160,11 +208,33 @@ pub fn reset_camera(system: &mut crate::System) {
     set_camera(system, &CameraValues::GAME, false);
 }
 
-/// the look around input, -1 to 1 each way; the game turns the view toward it, and back when it's 0
-pub fn set_look(system: &mut crate::System, x: f32, y: f32) {
+/// whether the look around hook is in the code
+pub fn has_look_hook(system: &mut crate::System) -> bool {
     let mut mem = Mem(system);
-    write(&mut mem, SURVEY_ANALOG, x.clamp(-1.0, 1.0));
-    write(&mut mem, SURVEY_ANALOG + 4, y.clamp(-1.0, 1.0));
+    mem.u32(LOOK_HOOK) == Some(LOOK_HOOK_FIRST) && mem.u32(LOOK_CALL) == Some(LOOK_CALL_WORD)
+}
+
+/// the camera's look around angles in radians (pitch, yaw), or the game's own w/ `on` false
+pub fn set_look_angles(system: &mut crate::System, on: bool, pitch: f32, yaw: f32) {
+    if !has_look_hook(system) {
+        return;
+    }
+    let mut mem = Mem(system);
+    write_code(&mut mem, LOOK_PITCH, if on { pitch } else { 0.0 }.to_bits());
+    write_code(&mut mem, LOOK_YAW, if on { yaw } else { 0.0 }.to_bits());
+    write_code(&mut mem, LOOK_FLAG, on as u32);
+}
+
+/// the aim speed, 1 the game's own: the aim curve's outputs, over a curve that's still the analog aim patch's line
+pub fn set_aim_speed(system: &mut crate::System, speed: f32) {
+    let mut mem = Mem(system);
+    let xs: Vec<Option<f32>> = (0..5).map(|i| mem.u32(AIM_CURVE + i * 8).map(f32::from_bits)).collect();
+    if xs != [Some(0.0), Some(1.0), Some(1.0), Some(1.0), Some(1.0)] {
+        return;
+    }
+    for i in 1..5 {
+        write(&mut mem, AIM_CURVE + i * 8 + 4, speed);
+    }
 }
 
 /// full animation updates for enemies at any distance, or the game's own skipping

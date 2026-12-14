@@ -243,12 +243,13 @@ fn main() {
                 zakuro_core::mercs3d::controls::set_camera(&mut system, &values, true);
             }
         }
-        // ZAKURO_MERCS_LOOK=from-to:x,y looks around in that frame range
+        // ZAKURO_MERCS_LOOK=from-to:yaw,pitch (degrees) looks around through the code.ips hook in that frame range
         if let Some((range, xy)) = std::env::var("ZAKURO_MERCS_LOOK").ok().as_deref().and_then(|s| s.split_once(':')).map(|(a, b)| (a.to_owned(), b.to_owned())) {
             let (a, b) = range.split_once('-').map(|(a, b)| (a.parse::<u64>().unwrap_or(0), b.parse::<u64>().unwrap_or(0))).unwrap_or((0, 0));
-            let (x, y) = xy.split_once(',').map(|(x, y)| (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0))).unwrap_or((0.0, 0.0));
+            let (x, y): (f32, f32) = xy.split_once(',').map(|(x, y)| (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0))).unwrap_or((0.0, 0.0));
             let on = (a..b).contains(&frame);
-            zakuro_core::mercs3d::controls::set_look(&mut system, if on { x } else { 0.0 }, if on { y } else { 0.0 });
+            // x, y in degrees: yaw, pitch
+            zakuro_core::mercs3d::controls::set_look_angles(&mut system, true, if on { y.to_radians() } else { 0.0 }, if on { x.to_radians() } else { 0.0 });
         }
         // ZAKURO_MERCS_LOD=1 full enemy animation at any distance, ZAKURO_MERCS_MELEE=1 the melee gate on
         if std::env::var_os("ZAKURO_MERCS_LOD").is_some() { zakuro_core::mercs3d::controls::set_animation_lod(&mut system, true); }
@@ -429,6 +430,8 @@ fn main() {
             let axis = |plus: PadState, minus: PadState| buttons.contains(plus) as i8 as f32 - buttons.contains(minus) as i8 as f32;
             // ZAKURO_CIRCLE_SCALE=0.5 pushes the circle pad half way
             let scale: f32 = std::env::var("ZAKURO_CIRCLE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+            // ZAKURO_AIM_WANT=0.42 pushes the circle pad as far as gives that aim input (the measured table)
+            let scale = std::env::var("ZAKURO_AIM_WANT").ok().and_then(|v| v.parse().ok()).map_or(scale, zakuro_core::mercs3d::controls::aim_push_for);
             system.set_input(InputState {
                 buttons,
                 touch,

@@ -272,9 +272,10 @@ pub fn update(system: &mut System, input: InputState) {
     // the buttons held now, past the header
     put32(system, base + PAD_BASE + 0x1C, buttons.bits());
 
-    // circle pad range is about ±150 on hardware
-    let circle_x = (input.circle_x.clamp(-1.0, 1.0) * 150.0) as i16;
-    let circle_y = (input.circle_y.clamp(-1.0, 1.0) * 150.0) as i16;
+    // circle pad range is about ±150 on hardware; a controller gives at most 1.0, past it is for games whose own
+    // reading never reaches full w/ 150 (Mercenaries 3D's aim, which wants about 166)
+    let circle_x = (input.circle_x.clamp(-1.25, 1.25) * 150.0) as i16;
+    let circle_y = (input.circle_y.clamp(-1.25, 1.25) * 150.0) as i16;
 
     let entry = base + PAD_BASE + SECTION_ENTRIES + next * 0x10;
     put32(system, entry, buttons.bits());

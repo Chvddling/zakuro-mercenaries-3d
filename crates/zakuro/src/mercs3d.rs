@@ -84,6 +84,12 @@ pub struct ControlSettings {
     pub aim_deadzone: f32,
     /// 0 off, toward 1 the aim follows the stick more slowly
     pub aim_smoothing: f32,
+    /// RE5's controller aiming: 10% deadzone, half speed for fine aim, speeding up while the stick is held all the way
+    pub re5_aim: bool,
+    /// RE5 aiming's top speed, degrees a second (the game's own is about 108)
+    pub aim_speed: f32,
+    /// RE5 look around: how much of the way to the stick's angle the view goes each 30th of a second
+    pub look_smoothing: f32,
 }
 
 impl Default for ControlSettings {
@@ -96,6 +102,9 @@ impl Default for ControlSettings {
             invert_look_y: false,
             aim_deadzone: 0.15,
             aim_smoothing: 0.0,
+            re5_aim: false,
+            aim_speed: controls::AIM_DEGREES,
+            look_smoothing: 0.35,
         }
     }
 }
@@ -135,7 +144,7 @@ impl Default for CameraSettings {
             distance_running: 120.0,
             distance_aiming: 70.0,
             look_sideways: 60.0,
-            look_vertical: 30.0,
+            look_vertical: 36.0,
         }
     }
 }
@@ -245,6 +254,12 @@ pub struct Mercs {
     running: f32,
     /// the aiming stick, smoothed
     aim: (f32, f32),
+    /// RE5 aiming's speed up while the stick's held all the way, 0 to 1
+    turbo: f32,
+    /// the look around angles shown, radians: pitch, yaw
+    look: (f32, f32),
+    /// the aim speed the game was last given
+    applied_aim_speed: Option<f32>,
     /// what the game was last given, to put the game's own back once when a setting goes off
     applied_camera: bool,
     applied_look: bool,
@@ -282,6 +297,9 @@ impl Mercs {
             moving: 0.0,
             running: 0.0,
             aim: (0.0, 0.0),
+            turbo: 0.0,
+            look: (0.0, 0.0),
+            applied_aim_speed: None,
             applied_camera: false,
             applied_look: false,
             applied_animation: None,
@@ -323,10 +341,12 @@ impl Mercs {
     pub fn before_frame(&mut self, system: &mut System, input: &mut InputState) {
         let in_match = self.screen == Screen::Match;
         let player = if in_match { self.player_now } else { None };
-        let aiming = player.is_some_and(|player| player.aiming());
+        let settings = self.settings.controls.clone();
+        // aiming as soon as the aim button's down (the game's own state comes a frame later), or as the game says
+        let aim_held = input.buttons.contains(PadState::R) || (settings.type_b && input.buttons.contains(PadState::ZL));
+        let aiming = in_match && (aim_held || player.is_some_and(|player| player.aiming()));
         let walk_stick = input.circle_x.hypot(input.circle_y);
         let (right_x, right_y) = (input.c_stick_x, input.c_stick_y);
-        let settings = self.settings.controls.clone();
 
         if settings.type_b {
             if input.buttons.contains(PadState::ZL) {
@@ -340,7 +360,24 @@ impl Mercs {
                 input.circle_y = right_y;
             }
         }
-        if aiming {
+        if aiming && settings.re5_aim {
+            // RE5's controller aim (uPlIntel FUN_00B86180): 10% deadzone on each axis, half speed scaled by the push,
+            // and a "turbo" that adds the other half while the stick's all the way out (+3 a second, -4 letting off)
+            let dead = |axis: f32| if axis.abs() <= 0.1 { 0.0 } else { axis.signum() * ((axis.abs() - 0.1) / 0.9).min(1.0) };
+            let (x, y) = (dead(input.circle_x), dead(input.circle_y));
+            let length = x.hypot(y);
+            let push = length.min(1.0);
+            let step = 1.0 / 60.0;
+            self.turbo = (self.turbo + if push >= 0.95 { 3.0 * step } else { -4.0 * step }).clamp(0.0, 1.0);
+            let speed = (0.45 * self.turbo + 0.5 * push * 1.0526).clamp(0.0, 1.0);
+            // the game's own stick reading has a soft first half and tops out at 0.84; the measured table undoes it
+            let reach = controls::aim_push_for(speed * controls::AIM_FULL);
+            let (x, y) = if length > 0.0 { (x / length * reach, y / length * reach) } else { (0.0, 0.0) };
+            input.circle_x = x;
+            input.circle_y = y;
+            self.aim = (0.0, 0.0);
+        } else if aiming {
+            self.turbo = 0.0;
             let (x, y) = (input.circle_x, input.circle_y);
             let length = x.hypot(y);
             let dead = settings.aim_deadzone.clamp(0.0, 0.95);
@@ -352,18 +389,36 @@ impl Mercs {
             input.circle_x = self.aim.0;
             input.circle_y = self.aim.1;
         } else {
+            self.turbo = 0.0;
             self.aim = (0.0, 0.0);
         }
+        let aim_speed = if settings.re5_aim { settings.aim_speed / controls::AIM_DEGREES } else { 1.0 };
+        if self.applied_aim_speed != Some(aim_speed) || self.frames % 60 == 0 {
+            controls::set_aim_speed(system, aim_speed);
+            self.applied_aim_speed = Some(aim_speed);
+        }
 
-        // looking around w/ the right stick, while not aiming; the game turns the view back when it's let go
-        let look = settings.right_stick_look && in_match && !aiming && !settings_type_b_aim(&settings, aiming);
-        if look {
-            let x = if settings.invert_look_x { -right_x } else { right_x };
-            let y = if settings.invert_look_y { -right_y } else { right_y };
-            controls::set_look(system, x, y);
+        // RE5's look around (FUN_00848260): past 30% on either axis the stick's place is the view's angle, up to
+        // 60 degrees sideways and 36 up and down, eased there and back when it's let go; never while aiming
+        if settings.right_stick_look && in_match {
+            let camera = &self.settings.camera;
+            let pushed = right_x.abs() > 0.3 || right_y.abs() > 0.3;
+            let (x, y) = if pushed && !aiming { (right_x, right_y) } else { (0.0, 0.0) };
+            let x = if settings.invert_look_x { -x } else { x };
+            let y = if settings.invert_look_y { -y } else { y };
+            let target = (-y * camera.look_vertical.to_radians(), -x * camera.look_sideways.to_radians());
+            if aiming {
+                self.look = (0.0, 0.0);
+            } else {
+                // the easing is per 30th of a second, two console frames
+                let ease = 1.0 - (1.0 - settings.look_smoothing.clamp(0.02, 1.0)).sqrt();
+                self.look = (self.look.0 + (target.0 - self.look.0) * ease, self.look.1 + (target.1 - self.look.1) * ease);
+            }
+            controls::set_look_angles(system, true, self.look.0, self.look.1);
             self.applied_look = true;
-        } else if self.applied_look || aiming {
-            controls::set_look(system, 0.0, 0.0);
+        } else if self.applied_look {
+            self.look = (0.0, 0.0);
+            controls::set_look_angles(system, false, 0.0, 0.0);
             self.applied_look = false;
         }
 
@@ -777,6 +832,7 @@ impl Mercs {
         let before = self.settings.clone();
         let mut open = true;
         let melee_gate = controls::has_melee_gate(system);
+        let look_hook = controls::has_look_hook(system);
         egui::Window::new("Mercenaries 3D").open(&mut open).default_width(380.0).show(ctx, |ui| {
           egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.8).show(ui, |ui| {
             egui::CollapsingHeader::new("Controls").default_open(true).show(ui, |ui| {
@@ -789,17 +845,31 @@ impl Mercs {
                 if !melee_gate {
                     ui.label(RichText::new("needs the new code.ips and a recompile from the library").weak().size(11.0));
                 }
-                ui.checkbox(&mut controls.right_stick_look, "Right stick looks around (snaps back when let go)");
-                ui.add_enabled_ui(controls.right_stick_look, |ui| {
+                ui.add_enabled_ui(look_hook, |ui| {
+                    ui.checkbox(&mut controls.right_stick_look, "Right stick looks around, RE5 style (swings back when let go)");
+                });
+                if !look_hook {
+                    ui.label(RichText::new("needs the new code.ips and a recompile from the library").weak().size(11.0));
+                }
+                ui.add_enabled_ui(controls.right_stick_look && look_hook, |ui| {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut controls.invert_look_x, "invert sideways");
                         ui.checkbox(&mut controls.invert_look_y, "invert up/down");
                     });
+                    ui.add(egui::Slider::new(&mut controls.look_smoothing, 0.05..=1.0).text("look snappiness"))
+                        .on_hover_text("How much of the way to the stick's angle the view goes each 30th of a second; 1 is instant.");
                 });
-                ui.add(egui::Slider::new(&mut controls.aim_deadzone, 0.0..=0.6).text("aim deadzone"))
-                    .on_hover_text("Of the aiming stick's travel. The controller's own 0.15 deadzone comes first, so below 0.15 the smallest push still jumps a little.");
-                ui.add(egui::Slider::new(&mut controls.aim_smoothing, 0.0..=0.9).text("aim smoothing"))
-                    .on_hover_text("0 is the stick as it is; higher, the aim catches up to the stick more slowly.");
+                ui.checkbox(&mut controls.re5_aim, "RE5 aiming")
+                    .on_hover_text("RE5's controller aim: small deadzone, half speed for a partial push, speeding up while the stick is held all the way out. The whole stick travel is used.");
+                if controls.re5_aim {
+                    ui.add(egui::Slider::new(&mut controls.aim_speed, 30.0..=300.0).text("aim speed (degrees a second)"))
+                        .on_hover_text("At a full push after the speed-up. The game's own top speed is about 108.");
+                } else {
+                    ui.add(egui::Slider::new(&mut controls.aim_deadzone, 0.0..=0.6).text("aim deadzone"))
+                        .on_hover_text("Of the aiming stick's travel. The controller's own 0.15 deadzone comes first, so below 0.15 the smallest push still jumps a little.");
+                    ui.add(egui::Slider::new(&mut controls.aim_smoothing, 0.0..=0.9).text("aim smoothing"))
+                        .on_hover_text("0 is the stick as it is; higher, the aim catches up to the stick more slowly.");
+                }
                 ui.label(RichText::new("R3: Wesker's dash (needs the new code.ips)").weak().size(11.0));
             });
             egui::CollapsingHeader::new("Camera").default_open(true).show(ui, |ui| {
@@ -817,7 +887,7 @@ impl Mercs {
                     ui.add(egui::Slider::new(&mut camera.distance_moving, 20.0..=400.0).text("walking"));
                     ui.add(egui::Slider::new(&mut camera.distance_running, 20.0..=400.0).text("running"));
                     ui.add(egui::Slider::new(&mut camera.distance_aiming, 10.0..=300.0).text("aiming"));
-                    ui.label("Looking around with the right stick (degrees)");
+                    ui.label("Looking around with the right stick (degrees, RE5: 60 and 36)");
                     ui.add(egui::Slider::new(&mut camera.look_sideways, 10.0..=120.0).text("sideways"));
                     ui.add(egui::Slider::new(&mut camera.look_vertical, 10.0..=80.0).text("up and down"));
                     if ui.button("Defaults").clicked() {
@@ -900,11 +970,6 @@ impl Mercs {
             self.save();
         }
     }
-}
-
-/// in type B the right stick aims while aiming, so it doesn't look around then
-fn settings_type_b_aim(settings: &ControlSettings, aiming: bool) -> bool {
-    settings.type_b && aiming
 }
 
 fn region(ui: &mut egui::Ui, name: &str, region: &mut Region) {
