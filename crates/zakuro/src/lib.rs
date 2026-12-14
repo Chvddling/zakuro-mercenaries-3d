@@ -1822,6 +1822,7 @@ impl App {
                 mercs3d::Request::Pause(pause) => self.paused = pause,
                 mercs3d::Request::Step => self.step_once = true,
                 mercs3d::Request::Toast(text) => self.menus.toast = Some((text, Instant::now())),
+                mercs3d::Request::Reset => actions.push(Action::Reset),
             }
         }
         for action in actions {

@@ -234,6 +234,7 @@ fn main() {
     let mercs_changes = std::env::var_os("ZAKURO_MERCS_CHANGES").is_some();
     let mut frame = first;
     let mut re5_look = zakuro_core::mercs3d::controls::Re5Look::default();
+    let mut remap = zakuro_core::mercs3d::controls::Remap::default();
     let mercs_every: Option<u64> = std::env::var("ZAKURO_MERCS_EVERY").ok().and_then(|n| n.parse().ok());
     while frame < frames {
         // ZAKURO_MERCS_CAMSET=fov,distance,aim fov,aim distance,first person fov writes the camera each frame
@@ -470,6 +471,18 @@ fn main() {
         mic_frame.store(frame, std::sync::atomic::Ordering::Relaxed);
         let frame_start = std::time::Instant::now();
         let faults = system.memory.fault_summary().len();
+        // ZAKURO_MERCS_REMAP=typeb,re5 runs the frontend's controller remap (type B, RE5 aiming) on the input
+        if let Ok(spec) = std::env::var("ZAKURO_MERCS_REMAP") {
+            let settings = zakuro_core::mercs3d::controls::RemapSettings {
+                type_b: spec.contains("typeb"),
+                re5_aim: spec.contains("re5"),
+                aim_deadzone: 0.15,
+                aim_smoothing: 0.0,
+            };
+            let mut input = system.services.hid.input.clone();
+            remap.apply(&mut input, true, &settings);
+            system.set_input(input);
+        }
         // ZAKURO_MERCS_RE5LOOK=1: the frontend's RE5 look around and aim start, from the scripted C-stick and R
         if std::env::var_os("ZAKURO_MERCS_RE5LOOK").is_some() {
             let input = system.services.hid.input.clone();
@@ -478,6 +491,7 @@ fn main() {
                 sideways_degrees: 60.0,
                 vertical_degrees: 36.0,
                 snappiness: std::env::var("ZAKURO_MERCS_SNAP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.35),
+                sensitivity: 1.0,
                 invert_x: false,
                 invert_y: false,
             };

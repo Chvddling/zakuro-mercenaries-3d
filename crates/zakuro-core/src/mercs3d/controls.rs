@@ -338,6 +338,8 @@ pub struct LookSettings {
     pub vertical_degrees: f32,
     /// how much of the way the view goes each 30th of a second, 1 instant
     pub snappiness: f32,
+    /// the stick's push is multiplied by this before it's an angle: above 1 the full angle comes before a full push
+    pub sensitivity: f32,
     pub invert_x: bool,
     pub invert_y: bool,
 }
@@ -350,7 +352,8 @@ impl Re5Look {
         } else {
             let (x, y) = stick;
             let pushed = x.abs() > 0.3 || y.abs() > 0.3;
-            let (x, y) = if pushed { (x, y) } else { (0.0, 0.0) };
+            let gain = settings.sensitivity.clamp(0.1, 4.0);
+            let (x, y) = if pushed { ((x * gain).clamp(-1.0, 1.0), (y * gain).clamp(-1.0, 1.0)) } else { (0.0, 0.0) };
             let x = if settings.invert_x { -x } else { x };
             let y = if settings.invert_y { -y } else { y };
             let target = (-y * settings.vertical_degrees.to_radians(), -x * settings.sideways_degrees.to_radians());
@@ -364,5 +367,79 @@ impl Re5Look {
     pub fn stop(&mut self, system: &mut crate::System) {
         *self = Re5Look::default();
         set_look_angles(system, false, 0.0, 0.0);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RemapSettings {
+    /// RE5's type B: LT aims, RT fires, the right stick aims while aiming
+    pub type_b: bool,
+    pub re5_aim: bool,
+    pub aim_deadzone: f32,
+    pub aim_smoothing: f32,
+}
+
+/// the controller as the game gets it: type B and the aiming stick. Aiming is the aim button held (R, or ZL in type B)
+/// and nothing else: the game stays in its fire state for half a second after the button's let go, while the player
+/// can already walk, so its state would hold the stick as an aiming stick that long
+#[derive(Clone, Debug, Default)]
+pub struct Remap {
+    /// the aiming stick, smoothed
+    aim: (f32, f32),
+    /// RE5 aiming's speed up while the stick's held all the way, 0 to 1
+    turbo: f32,
+}
+
+impl Remap {
+    /// returns whether the aim button's held
+    pub fn apply(&mut self, input: &mut crate::services::hid::InputState, in_match: bool, settings: &RemapSettings) -> bool {
+        use crate::services::hid::PadState;
+        let aiming = in_match && (input.buttons.contains(PadState::R) || (settings.type_b && input.buttons.contains(PadState::ZL)));
+        let (right_x, right_y) = (input.c_stick_x, input.c_stick_y);
+        if settings.type_b {
+            if input.buttons.contains(PadState::ZL) {
+                input.buttons |= PadState::R;
+            }
+            if aiming {
+                if input.buttons.contains(PadState::ZR) {
+                    input.buttons |= PadState::Y;
+                }
+                input.circle_x = right_x;
+                input.circle_y = right_y;
+            }
+        }
+        if aiming && settings.re5_aim {
+            // RE5's controller aim (uPlIntel FUN_00B86180): 10% deadzone on each axis, half speed scaled by the push,
+            // and a "turbo" that adds the other half while the stick's all the way out (+3 a second, -4 letting off)
+            let dead = |axis: f32| if axis.abs() <= 0.1 { 0.0 } else { axis.signum() * ((axis.abs() - 0.1) / 0.9).min(1.0) };
+            let (x, y) = (dead(input.circle_x), dead(input.circle_y));
+            let length = x.hypot(y);
+            let push = length.min(1.0);
+            let step = 1.0 / 60.0;
+            self.turbo = (self.turbo + if push >= 0.95 { 3.0 * step } else { -4.0 * step }).clamp(0.0, 1.0);
+            let speed = (0.45 * self.turbo + 0.5 * push * 1.0526).clamp(0.0, 1.0);
+            // the game's own stick reading has a soft first half and tops out at 0.84; the measured table undoes it
+            let reach = aim_push_for(speed * AIM_FULL);
+            let (x, y) = if length > 0.0 { (x / length * reach, y / length * reach) } else { (0.0, 0.0) };
+            input.circle_x = x;
+            input.circle_y = y;
+            self.aim = (0.0, 0.0);
+        } else if aiming {
+            self.turbo = 0.0;
+            let (x, y) = (input.circle_x, input.circle_y);
+            let length = x.hypot(y);
+            let dead = settings.aim_deadzone.clamp(0.0, 0.95);
+            let scaled = if length <= dead { 0.0 } else { ((length - dead) / (1.0 - dead)).min(1.0) };
+            let (x, y) = if length > 0.0 { (x / length * scaled, y / length * scaled) } else { (0.0, 0.0) };
+            // the more smoothing, the less of the way it goes each frame; at 0 it's the stick as is
+            let follow = 1.0 - settings.aim_smoothing.clamp(0.0, 0.95);
+            self.aim = (self.aim.0 + (x - self.aim.0) * follow, self.aim.1 + (y - self.aim.1) * follow);
+            input.circle_x = self.aim.0;
+            input.circle_y = self.aim.1;
+        } else {
+            self.turbo = 0.0;
+            self.aim = (0.0, 0.0);
+        }
+        aiming
     }
 }

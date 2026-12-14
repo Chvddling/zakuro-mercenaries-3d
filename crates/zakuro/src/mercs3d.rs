@@ -88,8 +88,10 @@ pub struct ControlSettings {
     pub re5_aim: bool,
     /// RE5 aiming's top speed, degrees a second (the game's own is about 108)
     pub aim_speed: f32,
-    /// RE5 look around: how much of the way to the stick's angle the view goes each 30th of a second
+    /// RE5 look around: how much of the way to the stick's angle the view goes each 30th of a second ("camera speed")
     pub look_smoothing: f32,
+    /// RE5 look around: the stick's push is multiplied by this before it's an angle ("camera sensitivity")
+    pub look_sensitivity: f32,
 }
 
 impl Default for ControlSettings {
@@ -105,6 +107,7 @@ impl Default for ControlSettings {
             re5_aim: true,
             aim_speed: controls::AIM_DEGREES,
             look_smoothing: 0.35,
+            look_sensitivity: 1.0,
         }
     }
 }
@@ -219,6 +222,8 @@ pub enum Request {
     Pause(bool),
     Step,
     Toast(String),
+    /// start the game again (after the save file changed under it)
+    Reset,
 }
 
 pub struct Mercs {
@@ -252,10 +257,10 @@ pub struct Mercs {
     /// how much the player walks and runs, smoothed: 0 standing to 1 moving, 0 walking to 1 running
     moving: f32,
     running: f32,
-    /// the aiming stick, smoothed
-    aim: (f32, f32),
-    /// RE5 aiming's speed up while the stick's held all the way, 0 to 1
-    turbo: f32,
+    /// type B and the aiming stick
+    remap: controls::Remap,
+    /// the save unlock asks once more
+    unlock_confirm: bool,
     /// RE5 style look around
     look: controls::Re5Look,
     /// the aim speed the game was last given
@@ -296,8 +301,8 @@ impl Mercs {
             player_now: None,
             moving: 0.0,
             running: 0.0,
-            aim: (0.0, 0.0),
-            turbo: 0.0,
+            remap: controls::Remap::default(),
+            unlock_confirm: false,
             look: controls::Re5Look::default(),
             applied_aim_speed: None,
             applied_camera: false,
@@ -342,56 +347,15 @@ impl Mercs {
         let in_match = self.screen == Screen::Match;
         let player = if in_match { self.player_now } else { None };
         let settings = self.settings.controls.clone();
-        // aiming as soon as the aim button's down (the game's own state comes a frame later), or as the game says
-        let aim_held = input.buttons.contains(PadState::R) || (settings.type_b && input.buttons.contains(PadState::ZL));
-        let aiming = in_match && (aim_held || player.is_some_and(|player| player.aiming()));
-        let walk_stick = input.circle_x.hypot(input.circle_y);
         let (right_x, right_y) = (input.c_stick_x, input.c_stick_y);
-
-        if settings.type_b {
-            if input.buttons.contains(PadState::ZL) {
-                input.buttons |= PadState::R;
-            }
-            if aiming {
-                if input.buttons.contains(PadState::ZR) {
-                    input.buttons |= PadState::Y;
-                }
-                input.circle_x = right_x;
-                input.circle_y = right_y;
-            }
-        }
-        if aiming && settings.re5_aim {
-            // RE5's controller aim (uPlIntel FUN_00B86180): 10% deadzone on each axis, half speed scaled by the push,
-            // and a "turbo" that adds the other half while the stick's all the way out (+3 a second, -4 letting off)
-            let dead = |axis: f32| if axis.abs() <= 0.1 { 0.0 } else { axis.signum() * ((axis.abs() - 0.1) / 0.9).min(1.0) };
-            let (x, y) = (dead(input.circle_x), dead(input.circle_y));
-            let length = x.hypot(y);
-            let push = length.min(1.0);
-            let step = 1.0 / 60.0;
-            self.turbo = (self.turbo + if push >= 0.95 { 3.0 * step } else { -4.0 * step }).clamp(0.0, 1.0);
-            let speed = (0.45 * self.turbo + 0.5 * push * 1.0526).clamp(0.0, 1.0);
-            // the game's own stick reading has a soft first half and tops out at 0.84; the measured table undoes it
-            let reach = controls::aim_push_for(speed * controls::AIM_FULL);
-            let (x, y) = if length > 0.0 { (x / length * reach, y / length * reach) } else { (0.0, 0.0) };
-            input.circle_x = x;
-            input.circle_y = y;
-            self.aim = (0.0, 0.0);
-        } else if aiming {
-            self.turbo = 0.0;
-            let (x, y) = (input.circle_x, input.circle_y);
-            let length = x.hypot(y);
-            let dead = settings.aim_deadzone.clamp(0.0, 0.95);
-            let scaled = if length <= dead { 0.0 } else { ((length - dead) / (1.0 - dead)).min(1.0) };
-            let (x, y) = if length > 0.0 { (x / length * scaled, y / length * scaled) } else { (0.0, 0.0) };
-            // the more smoothing, the less of the way it goes each frame; at 0 it's the stick as is
-            let follow = 1.0 - settings.aim_smoothing.clamp(0.0, 0.95);
-            self.aim = (self.aim.0 + (x - self.aim.0) * follow, self.aim.1 + (y - self.aim.1) * follow);
-            input.circle_x = self.aim.0;
-            input.circle_y = self.aim.1;
-        } else {
-            self.turbo = 0.0;
-            self.aim = (0.0, 0.0);
-        }
+        let walk_stick = input.circle_x.hypot(input.circle_y);
+        let remap = controls::RemapSettings {
+            type_b: settings.type_b,
+            re5_aim: settings.re5_aim,
+            aim_deadzone: settings.aim_deadzone,
+            aim_smoothing: settings.aim_smoothing,
+        };
+        let aim_held = self.remap.apply(input, in_match, &remap);
         let aim_speed = if settings.re5_aim { settings.aim_speed / controls::AIM_DEGREES } else { 1.0 };
         if self.applied_aim_speed != Some(aim_speed) || self.frames % 60 == 0 {
             controls::set_aim_speed(system, aim_speed);
@@ -406,13 +370,13 @@ impl Mercs {
                 sideways_degrees: camera.look_sideways,
                 vertical_degrees: camera.look_vertical,
                 snappiness: settings.look_smoothing,
+                sensitivity: settings.look_sensitivity,
                 invert_x: settings.invert_look_x,
                 invert_y: settings.invert_look_y,
             };
-            let game_aiming = player.is_some_and(|player| player.aiming());
-            // in type B the right stick aims once the gun's up; until then it still looks
-            let stick = (right_x, right_y);
-            self.look.step(system, stick, aim_held, game_aiming, &look);
+            // only the game's aim state proper (2), not the fire state that lingers after the button's let go
+            let game_aiming = player.is_some_and(|player| player.upper == 2);
+            self.look.step(system, (right_x, right_y), aim_held, game_aiming, &look);
             self.applied_look = true;
         } else if self.applied_look {
             self.look.stop(system);
@@ -853,8 +817,6 @@ impl Mercs {
                         ui.checkbox(&mut controls.invert_look_x, "invert sideways");
                         ui.checkbox(&mut controls.invert_look_y, "invert up/down");
                     });
-                    ui.add(egui::Slider::new(&mut controls.look_smoothing, 0.05..=1.0).text("look snappiness"))
-                        .on_hover_text("How much of the way to the stick's angle the view goes each 30th of a second; 1 is instant.");
                 });
                 ui.checkbox(&mut controls.re5_aim, "RE5 aiming")
                     .on_hover_text("RE5's controller aim: small deadzone, half speed for a partial push, speeding up while the stick is held all the way out. The whole stick travel is used.");
@@ -884,13 +846,45 @@ impl Mercs {
                     ui.add(egui::Slider::new(&mut camera.distance_moving, 20.0..=400.0).text("walking"));
                     ui.add(egui::Slider::new(&mut camera.distance_running, 20.0..=400.0).text("running"));
                     ui.add(egui::Slider::new(&mut camera.distance_aiming, 10.0..=300.0).text("aiming"));
-                    ui.label("Looking around with the right stick (degrees, RE5: 60 and 36)");
+                    ui.label("Looking around with the right stick");
+                    ui.add(egui::Slider::new(&mut self.settings.controls.look_smoothing, 0.05..=1.0).text("camera speed"))
+                        .on_hover_text("How much of the way to the stick's angle the view goes each 30th of a second; 1 is instant.");
+                    ui.add(egui::Slider::new(&mut self.settings.controls.look_sensitivity, 0.5..=3.0).text("camera sensitivity"))
+                        .on_hover_text("How much a push turns the view: at 2 a half push already turns it all the way.");
+                    ui.label("How far it turns (degrees, RE5: 60 and 36)");
                     ui.add(egui::Slider::new(&mut camera.look_sideways, 10.0..=120.0).text("sideways"));
                     ui.add(egui::Slider::new(&mut camera.look_vertical, 10.0..=80.0).text("up and down"));
                     if ui.button("Defaults").clicked() {
                         *camera = CameraSettings::default();
                     }
                 });
+            });
+            egui::CollapsingHeader::new("Save file").default_open(false).show(ui, |ui| {
+                let path = game::save::save_path(system);
+                if !path.exists() {
+                    ui.label("No save yet: play until the game saves once.");
+                } else if !self.unlock_confirm {
+                    if ui.button("Unlock everything, clear records…").on_hover_text("Stages, characters, costumes, weapons and skills unlocked; ranks, high scores, medals and counters cleared. The old save is kept next to it.").clicked() {
+                        self.unlock_confirm = true;
+                    }
+                } else {
+                    ui.label(RichText::new("This clears every high score and medal, and starts the game again.").color(egui::Color32::from_rgb(230, 170, 80)));
+                    ui.horizontal(|ui| {
+                        if ui.button("Unlock and restart").clicked() {
+                            self.unlock_confirm = false;
+                            match unlock_save(&path) {
+                                Ok(backup) => {
+                                    requests.push(Request::Toast(format!("Everything unlocked; the old save is {}", backup.display())));
+                                    requests.push(Request::Reset);
+                                }
+                                Err(error) => requests.push(Request::Toast(format!("Couldn't change the save: {error}"))),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.unlock_confirm = false;
+                        }
+                    });
+                }
             });
             egui::CollapsingHeader::new("Enemies").default_open(true).show(ui, |ui| {
                 ui.checkbox(&mut self.settings.full_animation, "Full animation at any distance")
@@ -967,6 +961,18 @@ impl Mercs {
             self.save();
         }
     }
+}
+
+/// the save edited in place, the old one kept as MER_SAVE.dat.before-unlock-<seconds>; returns the backup
+fn unlock_save(path: &std::path::Path) -> Result<PathBuf, String> {
+    let mut data = std::fs::read(path).map_err(|error| error.to_string())?;
+    game::save::unlock_everything(&mut data)?;
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let backup = path.with_file_name(format!("{}.before-unlock-{seconds}", game::save::SAVE_NAME));
+    std::fs::copy(path, &backup).map_err(|error| error.to_string())?;
+    std::fs::write(path, &data).map_err(|error| error.to_string())?;
+    log::info!("mercs3d: unlocked everything in {}, the old save is {}", path.display(), backup.display());
+    Ok(backup)
 }
 
 fn region(ui: &mut egui::Ui, name: &str, region: &mut Region) {
