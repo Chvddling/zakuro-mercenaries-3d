@@ -262,6 +262,24 @@ pub fn set_melee_gate(system: &mut crate::System, on: bool) {
     }
 }
 
+/// the button prompts' resolver (FUN_0049CC10) asks the control type through a cave, mods/mercs3d/add_qte.py: while
+/// the flag's set it hears type C, whose prompts (the grab escapes among them) take the D-pad over the face buttons
+const QTE_HOOK: u32 = 0x0049_CC98;
+const QTE_CAVE: u32 = 0x0081_1F90;
+const QTE_FLAG: u32 = 0x0081_1FA4;
+
+pub fn has_dpad_prompts(system: &mut crate::System) -> bool {
+    let mut mem = Mem(system);
+    mem.u32(QTE_HOOK) == Some(0xEB0D_D4BC) && mem.u32(QTE_CAVE) == Some(0xE59F_C00C)
+}
+
+pub fn set_dpad_prompts(system: &mut crate::System, on: bool) {
+    if has_dpad_prompts(system) {
+        let mut mem = Mem(system);
+        write_code(&mut mem, QTE_FLAG, on as u32);
+    }
+}
+
 /// what the local player does
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlayerNow {
@@ -396,6 +414,9 @@ impl Remap {
         use crate::services::hid::PadState;
         let aiming = in_match && (input.buttons.contains(PadState::R) || (settings.type_b && input.buttons.contains(PadState::ZL)));
         let (right_x, right_y) = (input.c_stick_x, input.c_stick_y);
+        // type B's strafe while aiming: the game's X held, the game gets its own (L + aim: the circle pad walks, the
+        // aim holds still, FUN_006F95F4) w/ the left stick, X itself kept from it
+        let strafing = settings.type_b && aiming && input.buttons.contains(PadState::X);
         if settings.type_b {
             if input.buttons.contains(PadState::ZL) {
                 input.buttons |= PadState::R;
@@ -404,9 +425,20 @@ impl Remap {
                 if input.buttons.contains(PadState::ZR) {
                     input.buttons |= PadState::Y;
                 }
-                input.circle_x = right_x;
-                input.circle_y = right_y;
+                if strafing {
+                    input.buttons.remove(PadState::X);
+                    input.buttons |= PadState::L;
+                } else {
+                    input.circle_x = right_x;
+                    input.circle_y = right_y;
+                }
             }
+        }
+        if strafing {
+            // the left stick as it is: walking, not aiming
+            self.turbo = 0.0;
+            self.aim = (0.0, 0.0);
+            return aiming;
         }
         if aiming && settings.re5_aim {
             // RE5's controller aim (uPlIntel FUN_00B86180): 10% deadzone on each axis, half speed scaled by the push,

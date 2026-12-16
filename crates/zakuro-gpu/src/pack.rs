@@ -26,6 +26,8 @@ pub enum Hashing {
 pub struct Pack {
     hashing: Hashing,
     materials: HashMap<u64, Arc<Material>>,
+    /// packs under this one, for the textures it has no picture for
+    under: Vec<Pack>,
 }
 
 /// one picture of a pack, read from disk once a texture it replaces gets drawn w/, and dropped once the GPU has it
@@ -121,7 +123,7 @@ impl Pack {
             materials.len(),
             if duplicates > 0 { format!(", {duplicates} files left out for another of the same hash") } else { String::new() }
         );
-        Some(Pack { hashing: config.hashing, materials })
+        Some(Pack { hashing: config.hashing, materials, under: Vec::new() })
     }
 
     /// the picture replacing a texture of these bytes, format and size,
@@ -132,7 +134,16 @@ impl Pack {
             Hashing::Bytes => Hashing::Rows,
             Hashing::Rows => Hashing::Bytes,
         };
-        [self.hashing, other].into_iter().find_map(|hashing| self.materials.get(&hash(hashing, data, format, width, height, rows)?).cloned())
+        [self.hashing, other]
+            .into_iter()
+            .find_map(|hashing| self.materials.get(&hash(hashing, data, format, width, height, rows)?).cloned())
+            .or_else(|| self.under.iter().find_map(|pack| pack.find(data, format, width, height, rows)))
+    }
+
+    /// this pack over another one: its pictures win, the other's fill in
+    pub fn over(mut self, pack: Pack) -> Pack {
+        self.under.push(pack);
+        self
     }
 }
 
@@ -878,7 +889,7 @@ mod tests {
         let material = |hash| Arc::new(Material { hash, path: PathBuf::new(), flipped: false, state: Mutex::new(State::OnDisk) });
         for hashing in [Hashing::Bytes, Hashing::Rows] {
             for named in [bytes, laid_out] {
-                let pack = Pack { hashing, materials: HashMap::from([(named, material(named))]) };
+                let pack = Pack { hashing, materials: HashMap::from([(named, material(named))]), under: Vec::new() };
                 assert_eq!(pack.find(&data, format, 8, 8, &mut rows).map(|found| found.hash), Some(named));
             }
         }

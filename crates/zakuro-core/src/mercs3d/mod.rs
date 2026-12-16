@@ -442,3 +442,20 @@ pub fn probe_manager_table(system: &mut crate::System, manager: u32) -> String {
     }
     text
 }
+
+/// a file of the game's RomFS by its path (folders by '/'), as the cartridge has it
+pub fn rom_file(system: &crate::System, path: &str) -> Option<Vec<u8>> {
+    let title = system.title.as_ref()?;
+    let fs = title.romfs.as_ref()?;
+    let mut dir = fs.root().ok()?;
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_some() {
+            dir = fs.subdirs(&dir).into_iter().find(|(_, child)| child.name.eq_ignore_ascii_case(part))?.1;
+        } else {
+            let file = fs.files(&dir).into_iter().find(|(_, file)| file.name.eq_ignore_ascii_case(part))?.1;
+            return title.read_romfs(&file, 0, file.data_size as usize).map(<[u8]>::to_vec);
+        }
+    }
+    None
+}

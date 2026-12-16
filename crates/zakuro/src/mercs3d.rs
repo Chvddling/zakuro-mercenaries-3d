@@ -127,6 +127,8 @@ pub struct MercsSettings {
     pub full_animation: bool,
     /// the boot goes straight to the main menu: warning, logos, "press start" and the title's menu passed by itself
     pub skip_intro: bool,
+    /// the look of the game's button pictures, the prompts' letters and the button font
+    pub button_icons: crate::mercs3d_icons::IconSet,
     /// the game's half pixel blur over each frame left out, it only softens and ghosts a picture drawn scaled
     /// (its dither for the 16 bit screen always is, see zakuro_gpu::raster::ImageCleanup)
     pub remove_blur: bool,
@@ -139,6 +141,8 @@ pub struct ControlSettings {
     pub type_b: bool,
     /// no melee prompts (kicks, suplexes) while the gun's up; needs the melee gate in code.ips
     pub ignore_melee_aiming: bool,
+    /// the button prompts (the grab escapes) on the D-pad, as the game's control type C has them
+    pub dpad_prompts: bool,
     /// the right stick looks around when not aiming, the view going back when it's let go
     pub right_stick_look: bool,
     pub invert_look_x: bool,
@@ -162,6 +166,7 @@ impl Default for ControlSettings {
         ControlSettings {
             type_b: false,
             ignore_melee_aiming: true,
+            dpad_prompts: true,
             right_stick_look: true,
             invert_look_x: false,
             invert_look_y: false,
@@ -238,6 +243,7 @@ impl Default for MercsSettings {
             full_animation: true,
             remove_blur: true,
             skip_intro: true,
+            button_icons: crate::mercs3d_icons::IconSet::default(),
         }
     }
 }
@@ -298,6 +304,14 @@ pub struct Mercs {
     path: Option<PathBuf>,
     /// where stuck states and the log go
     reports: Option<PathBuf>,
+    /// where the button icons' pack is made, and the player's own texture pack
+    icons_dir: Option<PathBuf>,
+    own_textures: Option<PathBuf>,
+    /// the bindings the frontend has now, and the icons last made for
+    pad_keys: Option<(crate::settings::PadButtons, crate::settings::Keys)>,
+    icons_made: Option<crate::mercs3d_icons::Wanted>,
+    /// frames run since the game started
+    ran: u64,
     pub panel_open: bool,
     screen: Screen,
     dots: Vec<Dot>,
@@ -341,7 +355,8 @@ pub struct Mercs {
     applied_camera: bool,
     applied_look: bool,
     applied_animation: Option<bool>,
-    applied_melee: Option<bool>,
+    /// melee gate and D-pad prompts as last written
+    applied_melee: Option<(bool, bool)>,
     /// the game's cockpit, to move its parts
     hud: hud::Hud,
     /// dragging the HUD's pieces about over the top screen
@@ -361,7 +376,12 @@ impl Mercs {
             intro,
             settings,
             path,
-            reports: data_dir.map(|dir| dir.join("mercs3d")),
+            reports: data_dir.as_ref().map(|dir| dir.join("mercs3d")),
+            icons_dir: data_dir.as_ref().map(|dir| dir.join("mercs3d").join("button-icons")),
+            own_textures: data_dir.as_ref().map(|dir| zakuro_core::mods::textures(dir, TITLE_ID)),
+            pad_keys: None,
+            icons_made: None,
+            ran: 0,
             // ZAKURO_MERCS_PANEL=1 opens the panel from the start, for looking at it w/o a keyboard
             panel_open: std::env::var_os("ZAKURO_MERCS_PANEL").is_some(),
             screen: Screen::Other,
@@ -437,7 +457,32 @@ impl Mercs {
     /// before each frame: the controller remapped for the game (type B, the aiming stick, R3 for Wesker's dash),
     /// and the camera, looking around and the other settings written into it. The right stick's click comes in as
     /// the Debug button, which the patched dash reads
+    /// the frontend's bindings, for the button icons
+    pub fn bindings(&mut self, pad: &crate::settings::PadButtons, keys: &crate::settings::Keys) {
+        if self.pad_keys.as_ref().is_none_or(|(p, k)| p != pad || k != keys) {
+            self.pad_keys = Some((pad.clone(), keys.clone()));
+        }
+    }
+
+    /// the button icons made again when the set or the bindings change, once the game's running
+    fn update_icons(&mut self, system: &mut System) {
+        let Some((pad, keys)) = self.pad_keys.clone() else { return };
+        let wanted = crate::mercs3d_icons::Wanted { set: self.settings.button_icons, pad, keys };
+        if self.icons_made.as_ref() == Some(&wanted) || self.ran < 30 {
+            return;
+        }
+        let made = self.icons_dir.as_deref().and_then(|dir| crate::mercs3d_icons::build(system, dir, &wanted));
+        let own = self.own_textures.clone();
+        let drawn = crate::mercs3d_icons::apply(system, made.as_deref(), own.as_deref());
+        if wanted.set != crate::mercs3d_icons::IconSet::Original && !drawn {
+            log::info!("mercs3d: the button icons need the 3D drawn on the GPU");
+        }
+        self.icons_made = Some(wanted);
+    }
+
     pub fn before_frame(&mut self, system: &mut System, input: &mut InputState) {
+        self.ran += 1;
+        self.update_icons(system);
         if let Some(intro) = &mut self.intro {
             // any button of the player's own hands the boot back to them
             if !input.buttons.is_empty() && intro.driving() {
@@ -540,9 +585,11 @@ impl Mercs {
         } else {
             self.hud.forget();
         }
-        if self.applied_melee != Some(settings.ignore_melee_aiming) || self.frames % 60 == 0 {
+        let gates = (settings.ignore_melee_aiming, settings.dpad_prompts);
+        if self.applied_melee != Some(gates) || self.frames % 60 == 0 {
             controls::set_melee_gate(system, settings.ignore_melee_aiming);
-            self.applied_melee = Some(settings.ignore_melee_aiming);
+            controls::set_dpad_prompts(system, settings.dpad_prompts);
+            self.applied_melee = Some(gates);
         }
     }
 
@@ -1091,6 +1138,8 @@ impl Mercs {
                     .on_hover_text("While aiming the right stick moves the aim and the left stick does nothing. LB stays strafe, RB still aims too.");
                 ui.add_enabled_ui(melee_gate, |ui| {
                     ui.checkbox(&mut controls.ignore_melee_aiming, "No melee prompts while aiming");
+                    ui.checkbox(&mut controls.dpad_prompts, "Grab escapes on the D-pad")
+                        .on_hover_text("Button prompts, like breaking free of a grab, ask for D-pad directions instead of A, B, X and Y, as the game's control type C does. Needs the patched code (code.ips).");
                 });
                 if !melee_gate {
                     ui.label(RichText::new("needs the new code.ips and a recompile from the library").weak().size(11.0));
@@ -1180,6 +1229,15 @@ impl Mercs {
                     .on_hover_text("The game updates far enemies' animation only every 2nd to 4th update to save the 3DS's time.");
             });
             egui::CollapsingHeader::new("Screens").default_open(true).show(ui, |ui| {
+                egui::ComboBox::from_label("Button icons")
+                    .selected_text(self.settings.button_icons.label())
+                    .show_ui(ui, |ui| {
+                        for set in crate::mercs3d_icons::IconSet::ALL {
+                            ui.selectable_value(&mut self.settings.button_icons, set, set.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text("The buttons the game shows (prompts like Break Free, and buttons in its text) drawn as this controller's, following your bindings. Needs the 3D drawn on the GPU.");
                 ui.checkbox(&mut self.settings.skip_intro, "Skip the intro")
                     .on_hover_text("Starts on the main menu: the warning, the logos, \"press start\" and the title's menu go by on their own, fast forwarded. Any button stops it. Takes effect the next time the game starts.");
                 ui.checkbox(&mut self.settings.remove_blur, "Remove the game's blur")

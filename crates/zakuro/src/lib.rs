@@ -10,6 +10,8 @@ mod input;
 mod library;
 mod menus;
 mod mercs3d;
+mod mercs3d_icons;
+mod mercs3d_icons_table;
 mod microphone;
 mod present;
 mod pro_controller;
@@ -1522,6 +1524,7 @@ impl App {
             recorder.record(input);
         }
         if let Some(mercs) = &mut self.mercs {
+            mercs.bindings(&self.settings.pad, &self.settings.keys);
             mercs.before_frame(&mut game.system, &mut input);
         }
         game.system.set_input(input);
