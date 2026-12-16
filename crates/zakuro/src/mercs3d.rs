@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Color32, Pos2, Rect, RichText, Vec2};
 use serde::{Deserialize, Serialize};
-use zakuro_core::mercs3d::{self as game, controls, Dot, Enemy, Screen, StartPoint};
+use zakuro_core::mercs3d::{self as game, controls, hud, Dot, Enemy, Screen, StartPoint};
 use zakuro_core::services::hid::{InputState, PadState};
 use zakuro_core::System;
 
@@ -36,6 +36,59 @@ impl Default for Region {
 /// the parts of the bottom screen, in its pixels: x, y, width, height
 const MINIMAP_SOURCE: [f32; 4] = [166.0, 44.0, 150.0, 152.0];
 const ITEMS_SOURCE: [f32; 4] = [2.0, 10.0, 138.0, 219.0];
+/// the bottom screen's weapon grid: 64 point cells, slots 0 1 2 down the left column, 3 4 5 down the right
+const CELL: f32 = 64.0;
+const CELLS: [[f32; 2]; 6] = [[5.0, 12.0], [5.0, 87.0], [5.0, 162.0], [75.0, 12.0], [75.0, 87.0], [75.0, 162.0]];
+/// how long a pressed D-pad arm stays lit
+const FLASH: f32 = 0.25;
+
+/// where the game's own score, timer or combo counter goes: its anchor in the top screen's 400x240 pixels, its size
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudPlace {
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+}
+
+impl Default for HudPlace {
+    fn default() -> HudPlace {
+        HudPlace { x: 0.0, y: 0.0, scale: 1.0 }
+    }
+}
+
+impl HudPlace {
+    fn game(part: hud::Part) -> HudPlace {
+        let [x, y] = part.anchor();
+        HudPlace { x, y, scale: 1.0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudLayout {
+    /// off leaves all three where the game puts them
+    pub custom: bool,
+    pub score: HudPlace,
+    pub timer: HudPlace,
+    pub combo: HudPlace,
+}
+
+impl Default for HudLayout {
+    fn default() -> HudLayout {
+        HudLayout { custom: true, score: HudPlace::game(hud::Part::Score), timer: HudPlace::game(hud::Part::Timer), combo: HudPlace::game(hud::Part::Combo) }
+    }
+}
+
+impl HudLayout {
+    fn place(&mut self, part: hud::Part) -> &mut HudPlace {
+        match part {
+            hud::Part::Score => &mut self.score,
+            hud::Part::Timer => &mut self.timer,
+            hud::Part::Combo => &mut self.combo,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -45,7 +98,12 @@ pub struct MercsSettings {
     /// the top screen at 16:9 in the single screen layout
     pub wide: bool,
     pub minimap: Region,
+    /// the weapons: the D-pad, or the game's own grid; its place and size either way
     pub items: Region,
+    /// the weapons as a D-pad: up and down the guns they switch to, left and right the grenades, the spray between
+    pub weapon_dpad: bool,
+    /// the game's score, timer and combo counter, moved and resized
+    pub hud: HudLayout,
     /// enemies show as red squares on the minimap
     pub enemy_dots: bool,
     pub dot_size: f32,
@@ -159,6 +217,8 @@ impl Default for MercsSettings {
             wide: true,
             minimap: Region { show: true, x: 0.779, y: 0.012, size: 0.344, alpha: 1.0 },
             items: Region { show: true, x: 0.0, y: 0.677, size: 0.323, alpha: 1.0 },
+            weapon_dpad: true,
+            hud: HudLayout::default(),
             enemy_dots: true,
             dot_size: 3.0,
             spawn_menu: true,
@@ -250,6 +310,11 @@ pub struct Mercs {
     /// the bottom screen's picture for the single screen layout
     bottom: Option<egui::TextureHandle>,
     bottom_pixels: Option<zakuro_core::Screen>,
+    /// the item pack as of the last frame
+    weapons: Option<game::weapons::Weapons>,
+    /// when each D-pad arm was last pressed: up, down, left, right
+    flashes: [Option<Instant>; 4],
+    held_dpad: PadState,
     /// the frame rate setting the game was last given
     applied_sixty: Option<bool>,
     /// the player, as of the last frame
@@ -270,6 +335,12 @@ pub struct Mercs {
     applied_look: bool,
     applied_animation: Option<bool>,
     applied_melee: Option<bool>,
+    /// the game's cockpit, to move its parts
+    hud: hud::Hud,
+    /// dragging the HUD's pieces about over the top screen
+    pub editing: bool,
+    /// a drag changed the layout, saved once it's let go
+    layout_dirty: bool,
 }
 
 impl Mercs {
@@ -297,6 +368,9 @@ impl Mercs {
             spawn: None,
             bottom: None,
             bottom_pixels: None,
+            weapons: None,
+            flashes: [None; 4],
+            held_dpad: PadState::empty(),
             applied_sixty: None,
             player_now: None,
             moving: 0.0,
@@ -309,6 +383,10 @@ impl Mercs {
             applied_look: false,
             applied_animation: None,
             applied_melee: None,
+            hud: hud::Hud::default(),
+            // ZAKURO_MERCS_EDIT=1 starts in the layout editor, for looking at it w/o a keyboard
+            editing: std::env::var_os("ZAKURO_MERCS_EDIT").is_some(),
+            layout_dirty: false,
         }
     }
 
@@ -347,6 +425,13 @@ impl Mercs {
         let in_match = self.screen == Screen::Match;
         let player = if in_match { self.player_now } else { None };
         let settings = self.settings.controls.clone();
+        let dpad = input.buttons & (PadState::UP | PadState::DOWN | PadState::LEFT | PadState::RIGHT);
+        for (index, arm) in [PadState::UP, PadState::DOWN, PadState::LEFT, PadState::RIGHT].into_iter().enumerate() {
+            if dpad.contains(arm) && !self.held_dpad.contains(arm) {
+                self.flashes[index] = Some(Instant::now());
+            }
+        }
+        self.held_dpad = dpad;
         let (right_x, right_y) = (input.c_stick_x, input.c_stick_y);
         let walk_stick = input.circle_x.hypot(input.circle_y);
         let remap = controls::RemapSettings {
@@ -412,6 +497,20 @@ impl Mercs {
             controls::set_animation_lod(system, self.settings.full_animation);
             self.applied_animation = Some(self.settings.full_animation);
         }
+        if in_match {
+            let layout = self.settings.hud;
+            let placements = hud::Part::ALL.map(|part| {
+                let place = match part {
+                    hud::Part::Score => layout.score,
+                    hud::Part::Timer => layout.timer,
+                    hud::Part::Combo => layout.combo,
+                };
+                (part, layout.custom.then_some(hud::Placement { x: place.x, y: place.y, scale: place.scale }))
+            });
+            self.hud.apply(system, &placements);
+        } else {
+            self.hud.forget();
+        }
         if self.applied_melee != Some(settings.ignore_melee_aiming) || self.frames % 60 == 0 {
             controls::set_melee_gate(system, settings.ignore_melee_aiming);
             self.applied_melee = Some(settings.ignore_melee_aiming);
@@ -461,10 +560,53 @@ impl Mercs {
             self.track(list, system, &mut requests);
         }
 
+        self.weapons = (in_match && self.settings.weapon_dpad).then(|| game::weapons::weapons(system)).flatten();
         // the bottom screen's picture, only while it's drawn over the top screen
         self.bottom_pixels = (self.single_screen_now() && self.screen == Screen::Match && (self.settings.minimap.show || self.settings.items.show))
             .then(|| system.read_screen_scaled(zakuro_common::Screen::Bottom));
         requests
+    }
+
+    /// the weapon D-pad, its tiles the game's own grid cells: up and down the guns they'd switch to, left and right
+    /// the grenades (slots 5 and 4), the spray in the middle
+    fn paint_dpad(&self, painter: &egui::Painter, texture: &egui::TextureHandle, top: Rect, region: Region, weapons: game::weapons::Weapons) {
+        let side = region.size * top.height();
+        let origin = Pos2::new(top.left() + region.x * top.width(), top.top() + region.y * top.height());
+        // laid out in 300 units: tiles of 96, the middle 88 across
+        let unit = side / 300.0;
+        let alpha = region.alpha;
+        let tile = |left: f32, top_: f32, size: f32| Rect::from_min_size(origin + Vec2::new(left, top_) * unit, Vec2::splat(size * unit));
+        let cell_uv = |slot: u32| {
+            let [x, y] = CELLS[slot as usize];
+            Rect::from_min_size(Pos2::new(x / 320.0, y / 240.0), Vec2::new(CELL / 320.0, CELL / 240.0))
+        };
+        let lit = |index: usize| self.flashes[index].is_some_and(|at| at.elapsed().as_secs_f32() < FLASH);
+        let orange = Color32::from_rgb(255, 138, 61);
+        let arm = |rect: Rect, slot: Option<u32>, dim: bool, index: usize| {
+            match slot {
+                Some(slot) => {
+                    let shade = if dim { 0.45 } else { 1.0 } * alpha;
+                    painter.image(texture.id(), rect, cell_uv(slot), Color32::from_white_alpha((shade * 255.0) as u8));
+                }
+                None => {
+                    painter.rect_filled(rect, 10.0 * unit, Color32::from_rgba_unmultiplied(30, 30, 32, (alpha * 0.6 * 255.0) as u8));
+                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "—", egui::FontId::monospace(28.0 * unit), Color32::from_gray(150).gamma_multiply(alpha));
+                }
+            }
+            if lit(index) {
+                painter.rect_stroke(rect, 10.0 * unit, egui::Stroke::new(4.0 * unit, orange.gamma_multiply(alpha)), egui::StrokeKind::Outside);
+            }
+        };
+        arm(tile(102.0, 0.0, 96.0), weapons.cycle(false), false, 0);
+        arm(tile(102.0, 204.0, 96.0), weapons.cycle(true), false, 1);
+        arm(tile(0.0, 102.0, 96.0), Some(5), !weapons.filled[5], 2);
+        arm(tile(204.0, 102.0, 96.0), Some(4), !weapons.filled[4], 3);
+        // the spray, ringed in green
+        let middle = tile(106.0, 106.0, 88.0);
+        let shade = if weapons.filled[3] { 1.0 } else { 0.45 } * alpha;
+        painter.image(texture.id(), middle, cell_uv(3), Color32::from_white_alpha((shade * 255.0) as u8));
+        let green = if weapons.filled[3] { Color32::from_rgb(143, 209, 79) } else { Color32::from_gray(90) };
+        painter.rect_stroke(middle, 16.0 * unit, egui::Stroke::new(3.0 * unit, green.gamma_multiply(alpha)), egui::StrokeKind::Inside);
     }
 
     fn track(&mut self, list: Vec<Enemy>, system: &mut System, requests: &mut Vec<Request>) {
@@ -644,6 +786,12 @@ impl Mercs {
                 if !region.show || region.alpha <= 0.0 {
                     continue;
                 }
+                if !minimap && self.settings.weapon_dpad {
+                    if let Some(weapons) = self.weapons {
+                        self.paint_dpad(&painter, &texture, top, region, weapons);
+                        continue;
+                    }
+                }
                 let height = region.size * top.height();
                 let width = height * source[2] / source[3];
                 let rect = Rect::from_min_size(Pos2::new(top.left() + region.x * top.width(), top.top() + region.y * top.height()), Vec2::new(width, height));
@@ -663,6 +811,12 @@ impl Mercs {
             self.paint_dots(&painter, place, scale, 1.0);
         }
 
+        if self.editing {
+            match top {
+                Some(top) => self.edit_layout(ctx, top),
+                None => self.editing = false,
+            }
+        }
         if self.settings.clocks || self.settings.ai {
             self.debug_overlay(ctx);
         }
@@ -671,6 +825,112 @@ impl Mercs {
             self.panel(ctx, system, fps, paused, &mut requests);
         }
         requests
+    }
+
+    /// the layout editor over the top screen: every piece a box, dragged to move, its corner dragged to resize
+    fn edit_layout(&mut self, ctx: &egui::Context, top: Rect) {
+        let before = self.settings.clone();
+        let (sx, sy) = (top.width() / 400.0, top.height() / 240.0);
+        let to_screen = |x: f32, y: f32| Pos2::new(top.left() + x * sx, top.top() + y * sy);
+        let orange = Color32::from_rgb(255, 150, 40);
+        egui::Area::new(egui::Id::new("mercs3d layout")).order(egui::Order::Foreground).fixed_pos(top.min).show(ctx, |ui| {
+            ui.set_min_size(top.size());
+            let painter = ui.painter().clone();
+            painter.rect_filled(top, 0.0, Color32::from_black_alpha(60));
+            let handle = 12.0;
+            // one box: its rect, its name; returns the body's drag and the corner's drag, in points
+            let boxed = |ui: &mut egui::Ui, rect: Rect, name: &str| -> (Vec2, Vec2) {
+                let body = ui.interact(rect, egui::Id::new(("mercs3d box", name)), egui::Sense::drag());
+                let corner_rect = Rect::from_center_size(rect.right_bottom(), Vec2::splat(handle));
+                let corner = ui.interact(corner_rect, egui::Id::new(("mercs3d corner", name)), egui::Sense::drag());
+                let hot = body.hovered() || body.dragged() || corner.hovered() || corner.dragged();
+                let color = if hot { orange } else { Color32::WHITE };
+                painter.rect_filled(rect, 4.0, color.gamma_multiply(0.12));
+                painter.rect_stroke(rect, 4.0, egui::Stroke::new(2.0, color), egui::StrokeKind::Inside);
+                painter.rect_filled(corner_rect, 2.0, color);
+                painter.text(rect.left_top() + Vec2::new(4.0, -2.0), egui::Align2::LEFT_BOTTOM, name, egui::FontId::proportional(13.0), color);
+                if body.hovered() || body.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if corner.hovered() || corner.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                }
+                (if body.dragged() { body.drag_delta() } else { Vec2::ZERO }, if corner.dragged() { corner.drag_delta() } else { Vec2::ZERO })
+            };
+
+            // the game's own score, timer and combo counter
+            if self.settings.hud.custom {
+                for (part, name) in [(hud::Part::Score, "Score"), (hud::Part::Timer, "Timer"), (hud::Part::Combo, "Combo")] {
+                    let place = self.settings.hud.place(part);
+                    let [l, t, r, b] = part.extent();
+                    let rect = Rect::from_min_max(to_screen(place.x + l * place.scale, place.y + t * place.scale), to_screen(place.x + r * place.scale, place.y + b * place.scale));
+                    let (moved, corner) = boxed(ui, rect, name);
+                    place.x += moved.x / sx;
+                    place.y += moved.y / sy;
+                    if corner != Vec2::ZERO {
+                        // the corner grows the box from its top left, the anchor shifting with it
+                        let height = (b - t) * place.scale * sy;
+                        let scale = (place.scale * (height + corner.y) / height).clamp(0.3, 4.0);
+                        let (left, top_edge) = (place.x + l * place.scale, place.y + t * place.scale);
+                        place.scale = scale;
+                        place.x = left - l * scale;
+                        place.y = top_edge - t * scale;
+                    }
+                }
+            }
+
+            // the pieces of the bottom screen drawn over the top one
+            if self.single_screen_now() || self.settings.single_screen {
+                let dpad = self.settings.weapon_dpad;
+                for (minimap, name) in [(true, "Minimap"), (false, if dpad { "Weapons" } else { "Items" })] {
+                    let region = if minimap { &mut self.settings.minimap } else { &mut self.settings.items };
+                    if !region.show {
+                        continue;
+                    }
+                    let source = if minimap { MINIMAP_SOURCE } else { ITEMS_SOURCE };
+                    let height = region.size * top.height();
+                    let width = if !minimap && dpad { height } else { height * source[2] / source[3] };
+                    let rect = Rect::from_min_size(Pos2::new(top.left() + region.x * top.width(), top.top() + region.y * top.height()), Vec2::new(width, height));
+                    let (moved, corner) = boxed(ui, rect, name);
+                    region.x += moved.x / top.width();
+                    region.y += moved.y / top.height();
+                    if corner != Vec2::ZERO {
+                        region.size = ((height + corner.y) / top.height()).clamp(0.05, 1.0);
+                    }
+                }
+            }
+        });
+
+        egui::Window::new("HUD layout")
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(top.center_bottom() - Vec2::new(0.0, 12.0))
+            .show(ctx, |ui| {
+                ui.label("Drag a box to move it, drag its corner to resize it.");
+                if !self.single_screen_now() || self.screen != Screen::Match {
+                    ui.label(RichText::new("Start a match to see the game's own pieces move with the boxes.").weak().size(11.0));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Reset").clicked() {
+                        let defaults = MercsSettings::default();
+                        self.settings.hud = HudLayout { custom: self.settings.hud.custom, ..defaults.hud };
+                        self.settings.minimap = defaults.minimap;
+                        self.settings.items = defaults.items;
+                    }
+                    if ui.button("Done").clicked() {
+                        self.editing = false;
+                    }
+                });
+            });
+        // saved once a drag is let go, not every frame of it
+        if self.settings != before {
+            self.layout_dirty = true;
+        }
+        if self.layout_dirty && !ctx.input(|input| input.pointer.any_down()) {
+            self.layout_dirty = false;
+            self.save();
+        }
     }
 
     fn paint_dots(&self, painter: &egui::Painter, place: impl Fn(f32, f32) -> Pos2, scale: f32, alpha: f32) {
@@ -895,11 +1155,30 @@ impl Mercs {
                 ui.add_enabled_ui(self.settings.single_screen, |ui| {
                     ui.checkbox(&mut self.settings.wide, "Top screen at 16:9");
                     region(ui, "Minimap", &mut self.settings.minimap);
-                    region(ui, "Items", &mut self.settings.items);
+                    ui.checkbox(&mut self.settings.weapon_dpad, "Weapons as a D-pad").on_hover_text("Up and down show the guns they switch to, left and right the grenades, the spray in the middle. Off: the game's own grid.");
+                    region(ui, if self.settings.weapon_dpad { "Weapons" } else { "Items" }, &mut self.settings.items);
                     if ui.button("Default places").clicked() {
                         let defaults = MercsSettings::default();
                         self.settings.minimap = defaults.minimap;
                         self.settings.items = defaults.items;
+                    }
+                });
+            });
+            egui::CollapsingHeader::new("HUD").default_open(true).show(ui, |ui| {
+                ui.checkbox(&mut self.settings.hud.custom, "Move and resize the score, timer and combo counter");
+                if ui.button("Edit the layout…").on_hover_text("Boxes over the top screen for the score, timer, combo counter, minimap and weapons: drag to move, drag a corner to resize.").clicked() {
+                    self.editing = true;
+                    self.panel_open = false;
+                }
+                ui.add_enabled_ui(self.settings.hud.custom, |ui| {
+                    for (part, name) in [(hud::Part::Score, "Score"), (hud::Part::Timer, "Timer"), (hud::Part::Combo, "Combo")] {
+                        let place = self.settings.hud.place(part);
+                        ui.label(name);
+                        ui.indent(name, |ui| {
+                            ui.add(egui::Slider::new(&mut place.x, -50.0..=450.0).text("across"));
+                            ui.add(egui::Slider::new(&mut place.y, -20.0..=260.0).text("down"));
+                            ui.add(egui::Slider::new(&mut place.scale, 0.3..=4.0).text("size"));
+                        });
                     }
                 });
             });

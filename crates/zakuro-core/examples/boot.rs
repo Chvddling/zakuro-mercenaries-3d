@@ -235,6 +235,7 @@ fn main() {
     let mut frame = first;
     let mut re5_look = zakuro_core::mercs3d::controls::Re5Look::default();
     let mut remap = zakuro_core::mercs3d::controls::Remap::default();
+    let mut hud = zakuro_core::mercs3d::hud::Hud::default();
     let mercs_every: Option<u64> = std::env::var("ZAKURO_MERCS_EVERY").ok().and_then(|n| n.parse().ok());
     while frame < frames {
         // ZAKURO_MERCS_CAMSET=fov,distance,aim fov,aim distance,first person fov writes the camera each frame
@@ -256,6 +257,21 @@ fn main() {
         // ZAKURO_MERCS_LOD=1 full enemy animation at any distance, ZAKURO_MERCS_MELEE=1 the melee gate on
         if std::env::var_os("ZAKURO_MERCS_LOD").is_some() { zakuro_core::mercs3d::controls::set_animation_lod(&mut system, true); }
         if std::env::var_os("ZAKURO_MERCS_MELEE").is_some() { zakuro_core::mercs3d::controls::set_melee_gate(&mut system, true); }
+        // ZAKURO_MERCS_HUD=score x,y,scale;timer x,y,scale;combo x,y,scale (top screen pixels, empty for the game's own)
+        if let Ok(spec) = std::env::var("ZAKURO_MERCS_HUD") {
+            let parts = zakuro_core::mercs3d::hud::Part::ALL;
+            let placements: Vec<_> = spec
+                .split(';')
+                .zip(parts)
+                .map(|(item, part)| {
+                    let v: Vec<f32> = item.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    (part, (v.len() == 3).then(|| zakuro_core::mercs3d::hud::Placement { x: v[0], y: v[1], scale: v[2] }))
+                })
+                .collect();
+            if !hud.apply(&mut system, &placements) && frame % 60 == 0 {
+                println!("frame {frame}: no cockpit");
+            }
+        }
         // ZAKURO_MERCS_POKE=from-to:addr=float;addr=float|... writes floats each frame in that frame range
         if let Ok(spec) = std::env::var("ZAKURO_MERCS_POKE") {
             for part in spec.split('|') {
@@ -266,8 +282,15 @@ fn main() {
                     for w in writes.split(';') {
                         if let Some((addr, value)) = w.split_once('=') {
                             let addr = u32::from_str_radix(addr.trim_start_matches("0x"), 16).unwrap_or(0);
-                            let value: f32 = value.parse().unwrap_or(0.0);
-                            system.memory.write32_privileged(addr, value.to_bits());
+                            // `addr=#hex` writes a raw word, `addr=|hex` ORs bits in
+                            let bits = if let Some(raw) = value.strip_prefix('#') {
+                                u32::from_str_radix(raw, 16).unwrap_or(0)
+                            } else if let Some(raw) = value.strip_prefix('|') {
+                                system.memory.peek32(addr) | u32::from_str_radix(raw, 16).unwrap_or(0)
+                            } else {
+                                value.parse::<f32>().unwrap_or(0.0).to_bits()
+                            };
+                            system.memory.write32_privileged(addr, bits);
                         }
                     }
                 }
@@ -348,6 +371,10 @@ fn main() {
                         print!("{}", zakuro_core::mercs3d::probe_manager_table(&mut system, player + offset));
                     }
                 }
+            }
+            if std::env::var_os("ZAKURO_MERCS_WEAPONS").is_some() {
+                let weapons = zakuro_core::mercs3d::weapons::weapons(&mut system);
+                println!("frame {frame} weapons {weapons:?} up {:?} down {:?}", weapons.and_then(|w| w.cycle(false)), weapons.and_then(|w| w.cycle(true)));
             }
             if std::env::var_os("ZAKURO_MERCS_CAM").is_some() {
                 println!("frame {frame} {} {:?}", zakuro_core::mercs3d::controls::probe_camera(&mut system), zakuro_core::mercs3d::controls::player_now(&mut system));

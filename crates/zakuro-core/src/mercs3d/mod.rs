@@ -2,7 +2,9 @@
 //! its starting points. Everything here reads (and in a few places writes) the game's own memory.
 
 pub mod controls;
+pub mod hud;
 pub mod save;
+pub mod weapons;
 pub mod mem;
 
 /// the title these addresses are for
