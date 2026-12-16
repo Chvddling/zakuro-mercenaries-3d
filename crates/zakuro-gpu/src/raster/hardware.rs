@@ -1604,6 +1604,8 @@ pub struct Hardware {
     /// what the draws do for frame interpolation
     pub(crate) pass: Pass,
     /// do draws go into twins at all, frame interpolation turns that on for a title drawing a picture every other refresh
+    /// the screens' pictures kept at full precision, not rounded to their 16 bit formats
+    pub(crate) full_precision_screens: bool,
     twins: bool,
     /// draws waiting to go into twins after the rendering they follow ends,
     /// so each run of draws into the same buffers renders into their twins once instead of once a draw
@@ -1842,6 +1844,7 @@ impl Hardware {
                 uploads: false,
                 rendering: None,
                 pass: Pass::Real,
+                full_precision_screens: false,
                 twins: false,
                 twin_draws: Vec::new(),
                 twin_copies: QuickMap::default(),
@@ -4367,7 +4370,8 @@ impl Hardware {
             t.scale.1 as i32,
             t.flip as i32,
             format_index(t.input_format),
-            format_index(t.output_format),
+            // a screen's picture (a linear output) kept at full precision, w/o the 16 bit rounding, when asked
+            if self.full_precision_screens && !t.output_tiled { format_index(ColorFormat::Rgba8) } else { format_index(t.output_format) },
             row as i32 * n,
             input_size.1 as i32 * n,
             footprint,

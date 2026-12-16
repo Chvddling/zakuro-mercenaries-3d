@@ -125,6 +125,9 @@ pub struct MercsSettings {
     pub camera: CameraSettings,
     /// enemies animate fully at any distance, not every 2nd to 4th update far away
     pub full_animation: bool,
+    /// the game's half pixel blur over each frame left out, it only softens and ghosts a picture drawn scaled
+    /// (its dither for the 16 bit screen always is, see zakuro_gpu::raster::ImageCleanup)
+    pub remove_blur: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -231,6 +234,7 @@ impl Default for MercsSettings {
             controls: ControlSettings::default(),
             camera: CameraSettings::default(),
             full_animation: true,
+            remove_blur: true,
         }
     }
 }
@@ -493,6 +497,7 @@ impl Mercs {
             self.applied_camera = false;
         }
 
+        system.gpu.set_image_cleanup(zakuro_gpu::raster::ImageCleanup { no_dither: true, no_blur: self.settings.remove_blur });
         if self.applied_animation != Some(self.settings.full_animation) || self.frames % 60 == 0 {
             controls::set_animation_lod(system, self.settings.full_animation);
             self.applied_animation = Some(self.settings.full_animation);
@@ -1151,6 +1156,8 @@ impl Mercs {
                     .on_hover_text("The game updates far enemies' animation only every 2nd to 4th update to save the 3DS's time.");
             });
             egui::CollapsingHeader::new("Screens").default_open(true).show(ui, |ui| {
+                ui.checkbox(&mut self.settings.remove_blur, "Remove the game's blur")
+                    .on_hover_text("The game lays a copy of each frame over itself half a pixel off to hide jagged edges on the 3DS. Drawn at a higher resolution it only makes the picture soft, with ghosted edges. The game's dither (the grain) is always left out.");
                 ui.checkbox(&mut self.settings.single_screen, "Single screen during a match");
                 ui.add_enabled_ui(self.settings.single_screen, |ui| {
                     ui.checkbox(&mut self.settings.wide, "Top screen at 16:9");

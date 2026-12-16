@@ -236,6 +236,10 @@ fn main() {
     let mut re5_look = zakuro_core::mercs3d::controls::Re5Look::default();
     let mut remap = zakuro_core::mercs3d::controls::Remap::default();
     let mut hud = zakuro_core::mercs3d::hud::Hud::default();
+    // ZAKURO_MERCS_IMAGE=clean leaves out the game's dither (the screens at full precision), =clean,noblur its blur too
+    if let Ok(spec) = std::env::var("ZAKURO_MERCS_IMAGE") {
+        system.gpu.set_image_cleanup(zakuro_gpu::raster::ImageCleanup { no_dither: spec.contains("clean"), no_blur: spec.contains("noblur") });
+    }
     let mercs_every: Option<u64> = std::env::var("ZAKURO_MERCS_EVERY").ok().and_then(|n| n.parse().ok());
     while frame < frames {
         // ZAKURO_MERCS_CAMSET=fov,distance,aim fov,aim distance,first person fov writes the camera each frame

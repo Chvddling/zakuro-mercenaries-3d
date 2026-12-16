@@ -446,6 +446,7 @@ impl Gpu {
                 input_format,
                 output_format,
             };
+            hardware.full_precision_screens = self.resources.cleanup.no_dither;
             match hardware.display_transfer(memory, &transfer) {
                 Ok(true) => {
                     self.transfers += 1;
@@ -739,6 +740,11 @@ impl Gpu {
     /// whether frame interpolation is on
     pub fn interpolates(&self) -> bool {
         self.interpolation.is_some()
+    }
+
+    /// Resident Evil: The Mercenaries 3D's dither and blur passes left out, see raster::ImageCleanup
+    pub fn set_image_cleanup(&mut self, cleanup: raster::ImageCleanup) {
+        self.resources.cleanup = cleanup;
     }
 
     /// draws the in between pictures from the next draw on, while the title keeps drawing a picture every other refresh, or stops

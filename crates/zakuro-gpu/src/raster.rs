@@ -1464,6 +1464,35 @@ pub struct Resources {
     /// the host GPU, when draws go to it instead of the software path
     #[cfg(feature = "vulkan")]
     pub(crate) hardware: Option<hardware::Hardware>,
+    /// Resident Evil: The Mercenaries 3D's own screen passes left out (see `ImageCleanup`)
+    pub cleanup: ImageCleanup,
+}
+
+/// Resident Evil: The Mercenaries 3D draws its top screen through two last passes made for the console's own pixels:
+/// the copy of the frame laid back over itself half a pixel off (a blur hiding jagged edges, 0x18419400 read into
+/// the main buffer 0x18054800), and an 8x8 dither texture over everything for the 16 bit screen. Drawn scaled, both
+/// keep the console's pixel size, a soft ghosting and a checker of grain. Left out, the dither needs the screen's
+/// picture kept at full precision, else the 16 bit banding it hid shows
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageCleanup {
+    pub no_dither: bool,
+    pub no_blur: bool,
+}
+
+const MERCS_MAIN_BUFFER: u32 = 0x1805_4800;
+const MERCS_FRAME_COPY: u32 = 0x1841_9400;
+
+/// is this draw one of the passes the cleanup leaves out: a quad over the whole top screen's viewport
+fn left_out(registers: &[u32], cleanup: ImageCleanup, vertex_count: usize, viewport: (f32, f32), target: u32) -> bool {
+    if vertex_count != 4 || viewport != (240.0, 400.0) || registers[REG_TEXTURE_CONFIG] & 1 == 0 {
+        return false;
+    }
+    let dimensions = registers[TEXTURE_UNIT_BASES[0] + 1];
+    let (width, height) = ((dimensions >> 16) & 0x7FF, dimensions & 0x7FF);
+    let texture = loc_register(registers, TEXTURE_UNIT_BASES[0] + 4);
+    let dither = cleanup.no_dither && (width, height) == (8, 8);
+    let blur = cleanup.no_blur && target == MERCS_MAIN_BUFFER && texture == MERCS_FRAME_COPY && (width, height) == (256, 512);
+    dither || blur
 }
 
 impl Resources {
@@ -3017,6 +3046,9 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         );
     }
 
+    if left_out(registers, resources.cleanup, vertex_count, (viewport_width, viewport_height), color_buffer_raw) {
+        return Some(0);
+    }
     // color writes need the buffer to allow them at all, then each channel's bit in GPUREG_DEPTH_COLOR_MASK
     let color_writable = registers[REG_COLOR_BUFFER_WRITE] != 0;
     let color_mask = registers[REG_DEPTH_COLOR_MASK] >> 8;
