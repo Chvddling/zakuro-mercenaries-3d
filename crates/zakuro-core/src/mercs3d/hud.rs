@@ -156,8 +156,13 @@ fn set_fields(system: &mut System, instance: u32, pos: [f32; 2], scale: f32) {
     system.memory.write32_privileged(instance + FLAGS, flags | DIRTY);
 }
 
-/// the cockpit unit, by its vtable, on the application heap: read a page at a time
+/// the cockpit unit, by its vtable, on the application heap
 fn find_unit(mem: &mut Mem) -> Option<u32> {
+    scan_heap(mem, UNIT_VTABLE, is_cockpit)
+}
+
+/// the first object on the application heap w/ this vtable that passes the check: read a page at a time
+pub(crate) fn scan_heap(mem: &mut Mem, vtable: u32, check: impl Fn(&mut Mem, u32) -> bool) -> Option<u32> {
     const START: u32 = 0x0800_0000;
     const END: u32 = 0x0C00_0000;
     const PAGE: u32 = 0x1000;
@@ -167,10 +172,10 @@ fn find_unit(mem: &mut Mem) -> Option<u32> {
         if mem.0.memory.is_readable(page, PAGE) {
             mem.0.memory.read_bytes(page, &mut bytes);
             for (index, word) in bytes.chunks_exact(4).enumerate() {
-                if u32::from_le_bytes([word[0], word[1], word[2], word[3]]) == UNIT_VTABLE {
-                    let unit = page + index as u32 * 4;
-                    if is_cockpit(mem, unit) {
-                        return Some(unit);
+                if u32::from_le_bytes([word[0], word[1], word[2], word[3]]) == vtable {
+                    let object = page + index as u32 * 4;
+                    if check(mem, object) {
+                        return Some(object);
                     }
                 }
             }

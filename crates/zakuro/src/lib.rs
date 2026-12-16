@@ -1412,7 +1412,9 @@ impl App {
         let candidates: &[gilrs::Button] = if self.mercs.is_some() { &[gilrs::Button::RightTrigger2] } else { &[gilrs::Button::RightTrigger2, gilrs::Button::RightThumb] };
         let trigger = candidates.iter().copied().find(|&button| free(button));
         let pad = self.focused || !self.options.focus_pad;
-        let fast = playing && (self.fast_forward_key || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger))));
+        // Mercenaries 3D's boot runs flat out while it's skipped to the main menu
+        let skipping = self.mercs.as_ref().is_some_and(mercs3d::Mercs::skipping_intro);
+        let fast = playing && (skipping || self.fast_forward_key || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger))));
         if fast {
             // the output waits out fast forward instead of running dry
             if let Some(audio) = &self.audio {
@@ -1441,7 +1443,7 @@ impl App {
 
         self.next_frame += FRAME_TIME;
         if fast {
-            self.next_frame = match self.options.fast_forward {
+            self.next_frame = match self.options.fast_forward.filter(|_| !skipping) {
                 // n frames in one frame's time, never more than a frame behind
                 Some(times) => (self.next_frame - FRAME_TIME + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
                 // nothing to wait for

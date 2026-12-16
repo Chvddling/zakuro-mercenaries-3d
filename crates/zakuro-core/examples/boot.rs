@@ -236,6 +236,9 @@ fn main() {
     let mut re5_look = zakuro_core::mercs3d::controls::Re5Look::default();
     let mut remap = zakuro_core::mercs3d::controls::Remap::default();
     let mut hud = zakuro_core::mercs3d::hud::Hud::default();
+    let (mut title, mut title_seen) = (None, None);
+    let mut intro_skip = std::env::var_os("ZAKURO_MERCS_SKIP").map(|_| zakuro_core::mercs3d::intro::IntroSkip::default());
+    let mut intro_reported = false;
     // ZAKURO_MERCS_IMAGE=clean leaves out the game's dither (the screens at full precision), =clean,noblur its blur too
     if let Ok(spec) = std::env::var("ZAKURO_MERCS_IMAGE") {
         system.gpu.set_image_cleanup(zakuro_gpu::raster::ImageCleanup { no_dither: spec.contains("clean"), no_blur: spec.contains("noblur") });
@@ -261,6 +264,23 @@ fn main() {
         // ZAKURO_MERCS_LOD=1 full enemy animation at any distance, ZAKURO_MERCS_MELEE=1 the melee gate on
         if std::env::var_os("ZAKURO_MERCS_LOD").is_some() { zakuro_core::mercs3d::controls::set_animation_lod(&mut system, true); }
         if std::env::var_os("ZAKURO_MERCS_MELEE").is_some() { zakuro_core::mercs3d::controls::set_melee_gate(&mut system, true); }
+        // ZAKURO_MERCS_TITLE=1 prints the title's state and phase when they change
+        if std::env::var_os("ZAKURO_MERCS_TITLE").is_some() {
+            if title.is_none() && frame % 30 == 0 {
+                title = zakuro_core::mercs3d::intro::find_title(&mut system);
+            }
+            if let Some(at) = title {
+                let now = zakuro_core::mercs3d::intro::title_state(&mut system, at)
+                    .map(|(state, phase)| (state, phase, zakuro_core::mercs3d::intro::state_phase(&mut system, at)));
+                if now != title_seen {
+                    println!("frame {frame}: title state/phase {now:?}");
+                    title_seen = now;
+                }
+                if now.is_none() {
+                    title = None;
+                }
+            }
+        }
         // ZAKURO_MERCS_HUD=score x,y,scale;timer x,y,scale;combo x,y,scale (top screen pixels, empty for the game's own)
         if let Ok(spec) = std::env::var("ZAKURO_MERCS_HUD") {
             let parts = zakuro_core::mercs3d::hud::Part::ALL;
@@ -453,7 +473,15 @@ fn main() {
             println!("--- verbose logging from frame {frame} ---");
         }
         let mashing = mash_buttons && (script.is_empty() || mash_until.is_some_and(|until| frame < until));
-        if let Some(replay) = &mut replay {
+        // ZAKURO_MERCS_SKIP=1 runs the intro skip, its presses in place of any other input while it runs
+        let skip_buttons = intro_skip.as_mut().and_then(|skip| skip.step(&mut system));
+        if intro_skip.as_ref().is_some_and(|skip| !skip.running()) && !intro_reported {
+            intro_reported = true;
+            println!("frame {frame}: intro skip done");
+        }
+        if let Some(buttons) = skip_buttons {
+            system.set_input(InputState { buttons, ..Default::default() });
+        } else if let Some(replay) = &mut replay {
             system.set_input(replay.input(frame));
         } else if !script.is_empty() && !mashing {
             let held = || script.iter().filter(|(start, ..)| (*start..*start + 6).contains(&frame));

@@ -3,6 +3,7 @@
 
 pub mod controls;
 pub mod hud;
+pub mod intro;
 pub mod save;
 pub mod weapons;
 pub mod mem;

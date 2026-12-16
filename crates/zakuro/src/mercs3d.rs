@@ -125,6 +125,8 @@ pub struct MercsSettings {
     pub camera: CameraSettings,
     /// enemies animate fully at any distance, not every 2nd to 4th update far away
     pub full_animation: bool,
+    /// the boot goes straight to the main menu: warning, logos, "press start" and the title's menu passed by itself
+    pub skip_intro: bool,
     /// the game's half pixel blur over each frame left out, it only softens and ghosts a picture drawn scaled
     /// (its dither for the 16 bit screen always is, see zakuro_gpu::raster::ImageCleanup)
     pub remove_blur: bool,
@@ -235,6 +237,7 @@ impl Default for MercsSettings {
             camera: CameraSettings::default(),
             full_animation: true,
             remove_blur: true,
+            skip_intro: true,
         }
     }
 }
@@ -343,6 +346,8 @@ pub struct Mercs {
     hud: hud::Hud,
     /// dragging the HUD's pieces about over the top screen
     pub editing: bool,
+    /// the boot driven to the main menu
+    intro: Option<game::intro::IntroSkip>,
     /// a drag changed the layout, saved once it's let go
     layout_dirty: bool,
 }
@@ -351,7 +356,9 @@ impl Mercs {
     pub fn new(config_dir: Option<PathBuf>, data_dir: Option<PathBuf>) -> Mercs {
         let path = config_dir.map(|dir| dir.join("mercs3d.toml"));
         let settings = path.as_deref().map(MercsSettings::load).unwrap_or_default();
+        let intro = settings.skip_intro.then(game::intro::IntroSkip::default);
         Mercs {
+            intro,
             settings,
             path,
             reports: data_dir.map(|dir| dir.join("mercs3d")),
@@ -401,6 +408,11 @@ impl Mercs {
     }
 
     /// the game waits on the starting point question
+    /// the boot being fast forwarded to the main menu
+    pub fn skipping_intro(&self) -> bool {
+        self.intro.as_ref().is_some_and(game::intro::IntroSkip::driving)
+    }
+
     pub fn holding(&self) -> bool {
         self.spawn.is_some()
     }
@@ -426,6 +438,18 @@ impl Mercs {
     /// and the camera, looking around and the other settings written into it. The right stick's click comes in as
     /// the Debug button, which the patched dash reads
     pub fn before_frame(&mut self, system: &mut System, input: &mut InputState) {
+        if let Some(intro) = &mut self.intro {
+            // any button of the player's own hands the boot back to them
+            if !input.buttons.is_empty() && intro.driving() {
+                intro.stop();
+            }
+            if let Some(buttons) = intro.step(system) {
+                *input = InputState { buttons, ..Default::default() };
+            }
+            if !intro.running() {
+                self.intro = None;
+            }
+        }
         let in_match = self.screen == Screen::Match;
         let player = if in_match { self.player_now } else { None };
         let settings = self.settings.controls.clone();
@@ -1156,6 +1180,8 @@ impl Mercs {
                     .on_hover_text("The game updates far enemies' animation only every 2nd to 4th update to save the 3DS's time.");
             });
             egui::CollapsingHeader::new("Screens").default_open(true).show(ui, |ui| {
+                ui.checkbox(&mut self.settings.skip_intro, "Skip the intro")
+                    .on_hover_text("Starts on the main menu: the warning, the logos, \"press start\" and the title's menu go by on their own, fast forwarded. Any button stops it. Takes effect the next time the game starts.");
                 ui.checkbox(&mut self.settings.remove_blur, "Remove the game's blur")
                     .on_hover_text("The game lays a copy of each frame over itself half a pixel off to hide jagged edges on the 3DS. Drawn at a higher resolution it only makes the picture soft, with ghosted edges. The game's dither (the grain) is always left out.");
                 ui.checkbox(&mut self.settings.single_screen, "Single screen during a match");
