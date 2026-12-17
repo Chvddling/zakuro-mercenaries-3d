@@ -335,6 +335,8 @@ pub struct Mercs {
     deleting_replay: Option<usize>,
     /// where the seek bar's being dragged to
     seek_drag: Option<u64>,
+    /// frames mouse and keyboard play has gone w/o finding the player, to tell the log once a match
+    mk_lost: u32,
     pub panel_open: bool,
     screen: Screen,
     dots: Vec<Dot>,
@@ -412,6 +414,7 @@ impl Mercs {
             editing_replay: None,
             deleting_replay: None,
             seek_drag: None,
+            mk_lost: 0,
             // ZAKURO_MERCS_PANEL=1 opens the panel from the start, for looking at it w/o a keyboard
             panel_open: std::env::var_os("ZAKURO_MERCS_PANEL").is_some(),
             screen: Screen::Other,
@@ -565,10 +568,46 @@ impl Mercs {
         }
     }
 
+    /// the keys mouse and keyboard play has for the console buttons the prompts show, when it's on
+    fn mouse_keyboard_icons(&self) -> Vec<(u32, String)> {
+        use crate::mercs3d_mouse::{Action, Bind};
+        let mk = &self.settings.mouse_keyboard;
+        if !mk.enabled {
+            return Vec::new();
+        }
+        let name = |action: Action| match mk.bind(action) {
+            Bind::Key(code) => format!("{code:?}"),
+            Bind::Mouse(winit::event::MouseButton::Left) => "MouseLeft".into(),
+            Bind::Mouse(winit::event::MouseButton::Right) => "MouseRight".into(),
+            Bind::Mouse(_) => "MouseMiddle".into(),
+        };
+        let mut list = vec![
+            (PadState::Y, Action::Action),
+            (PadState::B, Action::Run),
+            (PadState::A, Action::FirstAid),
+            (PadState::L, Action::Strafe),
+            (PadState::R, Action::Aim),
+            // grab escapes on the D-pad and the circle pad: the movement keys
+            (PadState::UP, Action::Forward),
+            (PadState::DOWN, Action::Back),
+            (PadState::LEFT, Action::Left),
+            (PadState::RIGHT, Action::Right),
+            (PadState::CIRCLE_UP, Action::Forward),
+            (PadState::CIRCLE_DOWN, Action::Back),
+            (PadState::CIRCLE_LEFT, Action::Left),
+            (PadState::CIRCLE_RIGHT, Action::Right),
+        ];
+        // grab escapes on the face buttons: X has no key of its own, the forward key answers it
+        if !self.settings.controls.dpad_prompts {
+            list.push((PadState::X, Action::Forward));
+        }
+        list.into_iter().map(|(button, action)| (button.bits(), name(action))).collect()
+    }
+
     /// the button icons made again when the set or the bindings change, once the game's running
     fn update_icons(&mut self, system: &mut System) {
         let Some((pad, keys)) = self.pad_keys.clone() else { return };
-        let wanted = crate::mercs3d_icons::Wanted { set: self.settings.button_icons, pad, keys };
+        let wanted = crate::mercs3d_icons::Wanted { set: self.settings.button_icons, pad, keys, mouse_keyboard: self.mouse_keyboard_icons() };
         if self.icons_made.as_ref() == Some(&wanted) || self.ran < 30 {
             return;
         }
@@ -647,6 +686,18 @@ impl Mercs {
         // mouse and keyboard: the look is the mouse's while the right stick rests
         let look_free = right_x.hypot(right_y) < 0.3;
         if self.plays_mouse_keyboard() {
+            // a diagnostic: mouse and keyboard play can't turn or aim a player it doesn't find
+            if self.player_now.is_none() {
+                self.mk_lost += 1;
+                if self.mk_lost == 120 {
+                    log::warn!("mouse and keyboard: no player to turn or aim for 2 seconds; players: {}", game::probe_players(system));
+                }
+            } else {
+                if self.mk_lost >= 120 {
+                    log::info!("mouse and keyboard: the player is found again");
+                }
+                self.mk_lost = 0;
+            }
             let mk = self.settings.mouse_keyboard.clone();
             let vertical = self.settings.camera.look_vertical;
             self.mk.step(system, input, &mk, player, settings.dpad_prompts, look_free, vertical);

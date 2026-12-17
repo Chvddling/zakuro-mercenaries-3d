@@ -69,6 +69,9 @@ pub struct Wanted {
     pub set: IconSet,
     pub pad: PadButtons,
     pub keys: Keys,
+    /// mouse and keyboard play's keys for console buttons (bits), which the keyboard set shows over the keyboard's
+    /// pad keys: winit's key name ("KeyF") or "MouseLeft", "MouseRight", "MouseMiddle"
+    pub mouse_keyboard: Vec<(u32, String)>,
 }
 
 fn atlas() -> Option<&'static RgbaImage> {
@@ -76,8 +79,65 @@ fn atlas() -> Option<&'static RgbaImage> {
     ATLAS.get_or_init(|| image::load_from_memory(include_bytes!("../assets/mercs3d_icons.png")).ok().map(|image| image.to_rgba8())).as_ref()
 }
 
-/// a picture of the atlas by name
+/// a picture of the atlas by name, or a mouse drawn here ("mouse_left", "glyph_mouse_right"...)
 fn icon(name: &str) -> Option<RgbaImage> {
+    if let Some(button) = name.strip_prefix("glyph_mouse_") {
+        return Some(mouse(button, true));
+    }
+    if let Some(button) = name.strip_prefix("mouse_") {
+        return Some(mouse(button, false));
+    }
+    atlas_icon(name)
+}
+
+/// a mouse, its pressed button lit: in the keycaps' grey and yellow, or as a white glyph for the game to tint
+fn mouse(button: &str, glyph: bool) -> RgbaImage {
+    let size = 128u32;
+    let mut out = RgbaImage::new(size, size);
+    // the body: an upright rounded oblong, 76 wide, 112 high, split into two buttons at the top
+    let (cx, cy, rx, ry) = (64.0f32, 64.0f32, 38.0f32, 56.0f32);
+    let lit_left = button == "left";
+    let lit_right = button == "right";
+    let lit_middle = button == "middle";
+    let (body, edge, lit, line) = if glyph {
+        ([255, 255, 255, 90], [255, 255, 255, 255], [255, 255, 255, 255], [0, 0, 0, 0])
+    } else {
+        ([126, 134, 142, 255], [40, 44, 50, 255], [236, 204, 40, 255], [40, 44, 50, 255])
+    };
+    for y in 0..size {
+        for x in 0..size {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            // a superellipse, rounder than a box, squarer than an ellipse
+            let d = ((fx - cx).abs() / rx).powf(2.6) + ((fy - cy).abs() / ry).powf(2.6);
+            if d > 1.0 {
+                continue;
+            }
+            let colour = if d > 0.86 {
+                edge
+            } else if fy < cy - 6.0 {
+                let left = fx < cx;
+                let divider = (fx - cx).abs() < 2.5 || (fy - (cy - 6.0)).abs() < 2.5;
+                let wheel = (fx - cx).abs() < 7.0 && fy > cy - 40.0 && fy < cy - 16.0;
+                if divider && !wheel {
+                    line
+                } else if wheel {
+                    if lit_middle { lit } else { edge }
+                } else if (left && lit_left) || (!left && lit_right) {
+                    lit
+                } else {
+                    body
+                }
+            } else {
+                body
+            };
+            out.put_pixel(x, y, Rgba(colour));
+        }
+    }
+    out
+}
+
+/// a picture of the atlas by name
+fn atlas_icon(name: &str) -> Option<RgbaImage> {
     let &(_, x, y, width, height) = ICONS.iter().find(|(entry, ..)| *entry == name)?;
     Some(imageops::crop_imm(atlas()?, x, y, width, height).to_image())
 }
@@ -136,9 +196,16 @@ fn prefix(set: IconSet) -> &'static str {
     }
 }
 
-/// the atlas name for a console button: what it's bound to on this controller
+/// the atlas name for a console button: what it's bound to on this controller ("mouse_..." for a mouse button,
+/// which the atlas hasn't, see picture)
 fn bound(wanted: &Wanted, button: PadState) -> Option<String> {
     if wanted.set == IconSet::Keyboard {
+        if let Some((_, bind)) = wanted.mouse_keyboard.iter().find(|(bits, _)| *bits == button.bits()) {
+            return Some(match bind.strip_prefix("Mouse") {
+                Some(mouse) => format!("mouse_{}", mouse.to_ascii_lowercase()),
+                None => format!("key_{bind}"),
+            });
+        }
         let keys = &wanted.keys;
         let key = [
             (PadState::A, keys.a),

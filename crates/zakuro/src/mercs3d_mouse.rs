@@ -240,6 +240,9 @@ pub struct MouseKeyboard {
     look_pitch: f32,
     /// easing back to level after aiming
     leveling: bool,
+    /// a diagnostic: the facing the last turn left, and how many turns in a row didn't hold
+    turned_to: Option<f32>,
+    turns_lost: u32,
     was_aiming: bool,
     /// a gun asked for by its number: the slot, frames left trying
     weapon_wanted: Option<(u32, u32)>,
@@ -325,6 +328,8 @@ impl MouseKeyboard {
     pub fn reset_play(&mut self) {
         self.look_pitch = 0.0;
         self.leveling = false;
+        self.turned_to = None;
+        self.turns_lost = 0;
         self.was_aiming = false;
         self.weapon_wanted = None;
         self.tap = 0;
@@ -392,6 +397,12 @@ impl MouseKeyboard {
             if right {
                 input.buttons |= PadState::R;
             }
+            // the keys the prompts show for the face buttons answer them too
+            for (action, button) in [(Action::Action, PadState::Y), (Action::Run, PadState::B), (Action::FirstAid, PadState::A)] {
+                if self.down(settings, action) {
+                    input.buttons |= button;
+                }
+            }
             self.tapped.clear();
             return;
         }
@@ -437,6 +448,22 @@ impl MouseKeyboard {
         // the mouse
         let turn = settings.turn_sensitivity * DEGREES_PER_COUNT;
         let aim = settings.aim_sensitivity * DEGREES_PER_COUNT;
+        // a diagnostic: turns that don't hold (something else sets the facing) are told to the log once
+        if let (Some(expected), Some(now)) = (self.turned_to.take(), controls::player_yaw(system)) {
+            let off = (now - expected).sin().abs();
+            if off > 0.05 {
+                self.turns_lost += 1;
+                if self.turns_lost == 30 {
+                    log::warn!(
+                        "mouse and keyboard: the player's facing doesn't take the mouse's turns (off by {:.1} degrees); players: {}",
+                        off.asin().to_degrees(),
+                        zakuro_core::mercs3d::probe_players(system)
+                    );
+                }
+            } else {
+                self.turns_lost = 0;
+            }
+        }
         if aiming {
             controls::turn_player(system, -(dx * aim).to_radians());
             if let Some(pitch) = controls::aim_pitch(system).filter(|_| dy != 0.0) {
@@ -447,6 +474,9 @@ impl MouseKeyboard {
             }
         } else if player.is_some() {
             controls::turn_player(system, -(dx * turn).to_radians());
+        }
+        if dx.abs() > 2.0 && player.is_some() {
+            self.turned_to = controls::player_yaw(system);
         }
         if look_free {
             let limit = vertical_degrees.to_radians();

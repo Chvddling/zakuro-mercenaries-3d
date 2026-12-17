@@ -210,6 +210,34 @@ pub fn match_paused(system: &mut crate::System) -> bool {
     mem.ptr(cockpit + 0x3C).and_then(|pause| mem.u32(pause + 0x158)).is_some_and(|flags| flags & 1 != 0)
 }
 
+/// a diagnostic: every character in the player manager's list, its class, the local flag (+0xCC0) and the
+/// upper/lower state managers' vtables, and the camera's
+pub fn probe_players(system: &mut crate::System) -> String {
+    let mut mem = mem::Mem(system);
+    let Some(manager) = mem.ptr(S_PLAYER) else { return "no player manager".into() };
+    let sentinel = manager + 0x1C;
+    let mut text = String::new();
+    let mut node = mem.ptr(sentinel + 4);
+    for _ in 0..8 {
+        let Some(at) = node.filter(|&at| at != sentinel) else { break };
+        if let Some(chara) = mem.ptr(at + 0x10) {
+            let class = mem.class_name(chara).unwrap_or_default();
+            text += &format!(
+                "[{chara:08X} {class} local {:?} upper {:08X?} lower {:08X?} pos {:?}] ",
+                mem.u8(chara + 0xCC0),
+                mem.u32(chara + controls::UPPER_STATES),
+                mem.u32(chara + controls::LOWER_STATES),
+                mem.vec3(chara + 0x40)
+            );
+        }
+        node = mem.ptr(at + 4);
+    }
+    if text.is_empty() {
+        text = "the player list is empty".into();
+    }
+    text
+}
+
 /// the player on this console
 pub fn local_player(mem: &mut mem::Mem) -> Option<u32> {
     let manager = mem.ptr(S_PLAYER)?;
