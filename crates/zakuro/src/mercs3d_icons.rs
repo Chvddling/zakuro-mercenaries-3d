@@ -72,6 +72,8 @@ pub struct Wanted {
     /// mouse and keyboard play's keys for console buttons (bits), which the keyboard set shows over the keyboard's
     /// pad keys: winit's key name ("KeyF") or "MouseLeft", "MouseRight", "MouseMiddle"
     pub mouse_keyboard: Vec<(u32, String)>,
+    /// the high-res HUD pack, whose HUD sheet the icons are drawn into
+    pub hires: Option<PathBuf>,
 }
 
 fn atlas() -> Option<&'static RgbaImage> {
@@ -349,8 +351,15 @@ fn font(original: &RgbaImage, wanted: &Wanted) -> RgbaImage {
 
 /// the HUD sheet drawn anew at 4x, the prompts' letters what this controller calls those buttons
 fn sheet(original: &RgbaImage, wanted: &Wanted) -> RgbaImage {
-    // the rest of the sheet as it was, pixel for pixel
-    let mut out = imageops::resize(original, original.width() * SCALE, original.height() * SCALE, imageops::FilterType::Nearest);
+    // the rest of the sheet as it was: the high-res pack's, or the game's pixel for pixel
+    let (width, height) = (original.width() * SCALE, original.height() * SCALE);
+    let hires = wanted
+        .hires
+        .as_ref()
+        .and_then(|dir| image::open(dir.join(SHEET_PICTURE)).ok())
+        .map(|picture| picture.to_rgba8())
+        .filter(|picture| picture.dimensions() == (width, height));
+    let mut out = hires.unwrap_or_else(|| imageops::resize(original, width, height, imageops::FilterType::Nearest));
     for (button, x, y) in LETTERS {
         let Some(glyph) = bound(wanted, button).and_then(|name| icon(&format!("glyph_{name}"))) else { continue };
         // the cell and the gap around it, up to the next one's
@@ -384,13 +393,25 @@ pub fn build(system: &System, dir: &Path, wanted: &Wanted) -> Option<PathBuf> {
     Some(dir.to_path_buf())
 }
 
-/// the icons' pack over the player's own (the game's mods folder's textures), or the player's alone
-pub fn apply(system: &mut System, icons: Option<&Path>, own: Option<&Path>) -> bool {
-    let own = own.and_then(zakuro_gpu::pack::Pack::open);
-    let pack = match (icons.and_then(zakuro_gpu::pack::Pack::open), own) {
-        (Some(icons), Some(own)) => Some(icons.over(own)),
-        (Some(icons), None) => Some(icons),
-        (None, own) => own,
-    };
+/// the HUD sheet's picture in a pack, by the hash Citra takes of it
+const SHEET_PICTURE: &str = "tex1_512x256_5830C1785D907BA5_0_mip0.png";
+
+/// the icons' pack over the player's own (the game's mods folder's textures) over the high-res HUD pack, those
+/// there are
+pub fn apply(system: &mut System, icons: Option<&Path>, own: Option<&Path>, hires: Option<&Path>) -> bool {
+    let layers = [icons, own, hires].map(|dir| dir.and_then(zakuro_gpu::pack::Pack::open));
+    let pack = layers.into_iter().flatten().rev().reduce(|under, over| over.over(under));
     system.gpu.set_texture_pack(pack.map(Arc::new))
+}
+
+/// the picture a prompt shows for a console button in this set, the player's own icon as it is: a face or shoulder
+/// button, or the D-pad (any way, or one)
+pub fn prompt_picture(wanted: &Wanted, button: Option<PadState>, dpad_way: Option<PadState>) -> Option<RgbaImage> {
+    if wanted.set == IconSet::Original {
+        return None;
+    }
+    match button {
+        Some(button) => icon(&bound(wanted, button)?),
+        None => direction(wanted, false, dpad_way),
+    }
 }

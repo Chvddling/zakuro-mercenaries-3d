@@ -1466,6 +1466,129 @@ pub struct Resources {
     pub(crate) hardware: Option<hardware::Hardware>,
     /// Resident Evil: The Mercenaries 3D's own screen passes left out (see `ImageCleanup`)
     pub cleanup: ImageCleanup,
+    /// Mercenaries 3D's button prompts taken out of the picture and told to the frontend, to draw over (see `Prompts`)
+    pub prompts: Prompts,
+}
+
+/// Mercenaries 3D draws its button prompts from its HUD sheet (id_merce/10_cockpit/tex/cockpit_00_ID_HQ.tex, 512x256
+/// RGBA8): a shape the game tints orange (a rounded box, a circle or a D-pad cross, filled and outlined) and a
+/// letter or an arrow on it it tints black. Taken, those sprites aren't drawn; where each one went is kept for the
+/// frontend, which draws the player's own icons there
+#[derive(Debug, Default)]
+pub struct Prompts {
+    pub take: bool,
+    pub sprites: Vec<PromptSprite>,
+    /// the sheet's addresses as seen, w/ whether they hold it
+    known: Vec<(u32, bool)>,
+}
+
+/// a prompt sprite: what it is, its box on the top screen (left, top, right, bottom in its 400x240 pixels, the
+/// screen upright) and its alpha
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PromptSprite {
+    pub cell: PromptCell,
+    pub rect: [f32; 4],
+    pub alpha: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptShape {
+    Box,
+    Circle,
+    Cross,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptCell {
+    Fill(PromptShape),
+    Outline(PromptShape),
+    /// A B X Y L R, 0 to 5
+    Letter(u8),
+    Arrow,
+}
+
+/// the sheet's cells in its pixels from the top left: x, y, w, h
+const PROMPT_CELLS: [(PromptCell, f32, f32, f32, f32); 16] = [
+    (PromptCell::Fill(PromptShape::Box), 372.0, 48.0, 32.0, 24.0),
+    (PromptCell::Outline(PromptShape::Box), 404.0, 48.0, 32.0, 24.0),
+    (PromptCell::Fill(PromptShape::Circle), 372.0, 72.0, 32.0, 32.0),
+    (PromptCell::Outline(PromptShape::Circle), 404.0, 72.0, 32.0, 32.0),
+    (PromptCell::Fill(PromptShape::Cross), 380.0, 104.0, 34.0, 34.0),
+    (PromptCell::Outline(PromptShape::Cross), 414.0, 104.0, 34.0, 34.0),
+    (PromptCell::Letter(0), 448.0, 100.0, 16.0, 20.0),
+    (PromptCell::Letter(1), 464.0, 100.0, 16.0, 20.0),
+    (PromptCell::Letter(2), 480.0, 100.0, 16.0, 20.0),
+    (PromptCell::Letter(3), 496.0, 100.0, 16.0, 20.0),
+    (PromptCell::Letter(4), 448.0, 120.0, 16.0, 20.0),
+    (PromptCell::Letter(5), 464.0, 120.0, 16.0, 20.0),
+    (PromptCell::Arrow, 480.0, 120.0, 10.0, 10.0),
+    (PromptCell::Arrow, 480.0, 130.0, 10.0, 10.0),
+    (PromptCell::Arrow, 490.0, 120.0, 10.0, 10.0),
+    (PromptCell::Arrow, 490.0, 130.0, 10.0, 10.0),
+];
+/// FNV-1a of the sheet's 8x8 tile w/ the letter A (tile 888, 256 bytes in)
+const PROMPT_SHEET_TILE: (usize, u64) = (888 * 256, 0x33C9_62EE_256C_9DC6);
+
+impl Prompts {
+    /// the frame's prompt sprites so far, handed over
+    pub fn take_sprites(&mut self) -> Vec<PromptSprite> {
+        std::mem::take(&mut self.sprites)
+    }
+
+    /// is texture 0 the HUD sheet
+    fn sheet<M: GpuMemory>(&mut self, registers: &[u32], memory: &mut M) -> bool {
+        if !self.take || registers[REG_TEXTURE_CONFIG] & 1 == 0 {
+            return false;
+        }
+        let dimensions = registers[TEXTURE_UNIT_BASES[0] + 1];
+        if ((dimensions >> 16) & 0x7FF, dimensions & 0x7FF) != (512, 256) || registers[REG_TEXTURE0_FORMAT] & 0xF != 0 {
+            return false;
+        }
+        let address = memory.translate(loc_register(registers, TEXTURE_UNIT_BASES[0] + 4));
+        if let Some(&(_, sheet)) = self.known.iter().find(|(at, _)| *at == address) {
+            return sheet;
+        }
+        let mut tile = [0u8; 256];
+        memory.read(address + PROMPT_SHEET_TILE.0 as u32, &mut tile);
+        let hash = tile.iter().fold(0xCBF2_9CE4_8422_2325u64, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3));
+        let sheet = hash == PROMPT_SHEET_TILE.1;
+        if self.known.len() > 16 {
+            self.known.clear();
+        }
+        self.known.push((address, sheet));
+        sheet
+    }
+
+    /// a sprite of the sheet: kept and left out when it's a prompt's
+    fn sprite(&mut self, shaded: &[Vertex], viewport: (f32, f32, f32, f32)) -> bool {
+        // a sprite the geometry shader made of one point: a quad, as a strip (4) or two triangles (6)
+        if !(shaded.len() == 4 || shaded.len() == 6) {
+            return false;
+        }
+        let placed: Vec<Screen> = shaded.iter().filter_map(|vertex| to_screen(vertex, viewport)).collect();
+        if placed.len() != shaded.len() {
+            return false;
+        }
+        let count = shaded.len() as f32;
+        // the cell, by the middle of the texels the quad reads (t counts from the sheet's bottom)
+        let (u, v) = shaded.iter().fold((0.0, 0.0), |(u, v), vertex| (u + vertex.texcoords[0][0] / count, v + vertex.texcoords[0][1] / count));
+        let (x, y) = (u * 512.0, (1.0 - v) * 256.0);
+        let Some(&(cell, ..)) = PROMPT_CELLS.iter().find(|&&(_, cx, cy, cw, ch)| x >= cx && x < cx + cw && y >= cy && y < cy + ch) else {
+            return false;
+        };
+        // the top screen's buffer is the screen on its side: 240 across, 400 up; its y is the screen's x from the
+        // left, its x the screen's y from the bottom
+        let (vx, vy, width, height) = viewport;
+        let xs = placed.iter().map(|p| p.y - vy);
+        let ys = placed.iter().map(|p| width - (p.x - vx));
+        let (left, right) = (xs.clone().fold(f32::MAX, f32::min), xs.fold(f32::MIN, f32::max));
+        let (top, bottom) = (ys.clone().fold(f32::MAX, f32::min), ys.fold(f32::MIN, f32::max));
+        // the buffer may be drawn larger than the console's (the resolution setting)
+        let scale = (height / 400.0).max(width / 240.0).max(1e-3);
+        let alpha = shaded.iter().map(|vertex| vertex.color[3]).sum::<f32>() / count;
+        self.sprites.push(PromptSprite { cell, rect: [left / scale, top / scale, right / scale, bottom / scale], alpha });
+        true
+    }
 }
 
 /// Resident Evil: The Mercenaries 3D draws its top screen through two last passes made for the console's own pixels:
@@ -2792,7 +2915,10 @@ pub fn draw<M: GpuMemory>(
     );
     // the GPU decodes the arrays itself when it shades the draw, from the first vertex the draw uses to the last
     #[cfg(feature = "vulkan")]
-    if resources.hardware.as_ref().is_some_and(|hardware| hardware.shades()) && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 {
+    if resources.hardware.as_ref().is_some_and(|hardware| hardware.shades())
+        && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2
+        && !(vertex_count <= 4 && resources.prompts.sheet(registers, memory))
+    {
         let index_short = registers[REG_INDEX_ARRAY] & 0x8000_0000 != 0;
         let first_vertex = registers[REG_VERTEX_OFFSET];
         let (first, span) = if indexed {
@@ -3049,6 +3175,8 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     if left_out(registers, resources.cleanup, vertex_count, (viewport_width, viewport_height), color_buffer_raw) {
         return Some(0);
     }
+    // a prompt's sprite is shaded here, to see where it goes
+    let prompt = vertex_count <= 4 && resources.prompts.sheet(registers, memory);
     // color writes need the buffer to allow them at all, then each channel's bit in GPUREG_DEPTH_COLOR_MASK
     let color_writable = registers[REG_COLOR_BUFFER_WRITE] != 0;
     let color_mask = registers[REG_DEPTH_COLOR_MASK] >> 8;
@@ -3127,7 +3255,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
             Vertices::Raw { vertex_shader, raw, order } => Some((vertex_shader, hardware::Inputs::Raw(raw), None, Some(order))),
             Vertices::Shaded(_) | Vertices::Prepared(_) => None,
         };
-        if let Some((unit, inputs, order, raw)) = unshaded.filter(|_| hardware.shades() && whole && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2) {
+        if let Some((unit, inputs, order, raw)) = unshaded.filter(|_| hardware.shades() && whole && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 && !prompt) {
             // GPUREG_PRIMITIVE_CONFIG bits 9 to 8, 0 = triangle list, 1 = strip, 2 = fan,
             // 3 = whatever the geometry shader emitted, which is a list
             let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 0x3;
@@ -3171,6 +3299,13 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         #[cfg(feature = "vulkan")]
         Vertices::Raw { .. } => return None,
     };
+    if prompt {
+        let at = |i: usize| order.map_or(i, |order| order[i]);
+        let quad: Vec<Vertex> = (0..order.map_or(shaded.len(), <[usize]>::len)).map(|i| shaded[at(i)]).collect();
+        if resources.prompts.sprite(&quad, viewport) {
+            return Some(0);
+        }
+    }
     let (placed, indices) = (&placement.placed, &placement.indices);
     let (triangle_count, clipped_away, culled) = (placement.triangles, placement.clipped_away, placement.culled);
     let mut stats = FillStats::default();

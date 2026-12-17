@@ -747,6 +747,16 @@ impl Gpu {
         self.resources.cleanup = cleanup;
     }
 
+    /// Mercenaries 3D's button prompts taken out of the picture, for the frontend to draw (see raster::Prompts)
+    pub fn set_take_prompts(&mut self, take: bool) {
+        self.resources.prompts.take = take;
+    }
+
+    /// the prompt sprites drawn since the last call
+    pub fn take_prompts(&mut self) -> Vec<raster::PromptSprite> {
+        self.resources.prompts.take_sprites()
+    }
+
     /// draws the in between pictures from the next draw on, while the title keeps drawing a picture every other refresh, or stops
     pub fn set_twins(&mut self, twins: bool) {
         #[cfg(feature = "vulkan")]

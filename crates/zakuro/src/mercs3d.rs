@@ -131,6 +131,8 @@ pub struct MercsSettings {
     pub mouse_keyboard: crate::mercs3d_mouse::MouseKeyboardSettings,
     /// the look of the game's button pictures, the prompts' letters and the button font
     pub button_icons: crate::mercs3d_icons::IconSet,
+    /// the HUD's textures from the high-res pack, when it's there
+    pub hires_hud: bool,
     /// the game's half pixel blur over each frame left out, it only softens and ghosts a picture drawn scaled
     /// (its dither for the 16 bit screen always is, see zakuro_gpu::raster::ImageCleanup)
     pub remove_blur: bool,
@@ -247,6 +249,7 @@ impl Default for MercsSettings {
             skip_intro: true,
             button_icons: crate::mercs3d_icons::IconSet::default(),
             mouse_keyboard: crate::mercs3d_mouse::MouseKeyboardSettings::default(),
+            hires_hud: true,
         }
     }
 }
@@ -318,6 +321,8 @@ pub struct Mercs {
     /// where the button icons' pack is made, and the player's own texture pack
     icons_dir: Option<PathBuf>,
     own_textures: Option<PathBuf>,
+    /// the high-res HUD pack (data folder's mercs3d/hud-hires), the game's HUD textures upscaled
+    hires_dir: Option<PathBuf>,
     /// the bindings the frontend has now, and the icons last made for
     pad_keys: Option<(crate::settings::PadButtons, crate::settings::Keys)>,
     icons_made: Option<crate::mercs3d_icons::Wanted>,
@@ -337,6 +342,9 @@ pub struct Mercs {
     seek_drag: Option<u64>,
     /// frames mouse and keyboard play has gone w/o finding the player, to tell the log once a match
     mk_lost: u32,
+    /// the game's button prompts, taken out of the picture last frame, and the player's icons drawn in their place
+    prompts: Vec<zakuro_gpu::raster::PromptSprite>,
+    prompt_textures: HashMap<String, Option<egui::TextureHandle>>,
     pub panel_open: bool,
     screen: Screen,
     dots: Vec<Dot>,
@@ -404,6 +412,7 @@ impl Mercs {
             reports: data_dir.as_ref().map(|dir| dir.join("mercs3d")),
             icons_dir: data_dir.as_ref().map(|dir| dir.join("mercs3d").join("button-icons")),
             own_textures: data_dir.as_ref().map(|dir| zakuro_core::mods::textures(dir, TITLE_ID)),
+            hires_dir: data_dir.as_ref().map(|dir| dir.join("mercs3d").join("hud-hires")),
             pad_keys: None,
             icons_made: None,
             ran: 0,
@@ -415,6 +424,8 @@ impl Mercs {
             deleting_replay: None,
             seek_drag: None,
             mk_lost: 0,
+            prompts: Vec::new(),
+            prompt_textures: HashMap::new(),
             // ZAKURO_MERCS_PANEL=1 opens the panel from the start, for looking at it w/o a keyboard
             panel_open: std::env::var_os("ZAKURO_MERCS_PANEL").is_some(),
             screen: Screen::Other,
@@ -607,17 +618,19 @@ impl Mercs {
     /// the button icons made again when the set or the bindings change, once the game's running
     fn update_icons(&mut self, system: &mut System) {
         let Some((pad, keys)) = self.pad_keys.clone() else { return };
-        let wanted = crate::mercs3d_icons::Wanted { set: self.settings.button_icons, pad, keys, mouse_keyboard: self.mouse_keyboard_icons() };
+        let hires = self.hires_dir.clone().filter(|dir| self.settings.hires_hud && dir.is_dir());
+        let wanted = crate::mercs3d_icons::Wanted { set: self.settings.button_icons, pad, keys, mouse_keyboard: self.mouse_keyboard_icons(), hires: hires.clone() };
         if self.icons_made.as_ref() == Some(&wanted) || self.ran < 30 {
             return;
         }
         let made = self.icons_dir.as_deref().and_then(|dir| crate::mercs3d_icons::build(system, dir, &wanted));
         let own = self.own_textures.clone();
-        let drawn = crate::mercs3d_icons::apply(system, made.as_deref(), own.as_deref());
+        let drawn = crate::mercs3d_icons::apply(system, made.as_deref(), own.as_deref(), hires.as_deref());
         if wanted.set != crate::mercs3d_icons::IconSet::Original && !drawn {
             log::info!("mercs3d: the button icons need the 3D drawn on the GPU");
         }
         self.icons_made = Some(wanted);
+        self.prompt_textures.clear();
     }
 
     pub fn before_frame(&mut self, system: &mut System, input: &mut InputState) {
@@ -754,6 +767,8 @@ impl Mercs {
         }
 
         system.gpu.set_image_cleanup(zakuro_gpu::raster::ImageCleanup { no_dither: true, no_blur: self.settings.remove_blur });
+        // the game's prompts give way to the player's icons, drawn over at the window's resolution
+        system.gpu.set_take_prompts(self.settings.button_icons != crate::mercs3d_icons::IconSet::Original);
         if self.applied_animation != Some(self.settings.full_animation) || self.frames % 60 == 0 {
             controls::set_animation_lod(system, self.settings.full_animation);
             self.applied_animation = Some(self.settings.full_animation);
@@ -1027,6 +1042,7 @@ impl Mercs {
         self.last_update = Some(now);
         self.check_start(system);
         self.read_screen(system);
+        self.prompts = system.gpu.take_prompts();
         // a match starting is recorded from here on, from the same start a playback has
         if self.replays.after_frame(system, self.screen, self.match_paused) {
             self.replay_reset();
@@ -1064,6 +1080,77 @@ impl Mercs {
         self.bottom_pixels = (self.single_screen_now() && self.screen == Screen::Match && (self.settings.minimap.show || self.settings.items.show))
             .then(|| system.read_screen_scaled(zakuro_common::Screen::Bottom));
         requests
+    }
+
+    /// the player's icons where the game's prompts were: each prompt's filled shape, w/ the letter or arrow on it
+    fn paint_prompts(&mut self, ctx: &egui::Context, top: Rect) {
+        use zakuro_gpu::raster::{PromptCell, PromptShape};
+        if self.prompts.is_empty() {
+            return;
+        }
+        let Some(wanted) = self.icons_made.clone() else { return };
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("mercs3d prompts")));
+        let to_window = |[left, top_, right, bottom]: [f32; 4]| {
+            Rect::from_min_max(
+                Pos2::new(top.left() + left / 400.0 * top.width(), top.top() + top_ / 240.0 * top.height()),
+                Pos2::new(top.left() + right / 400.0 * top.width(), top.top() + bottom / 240.0 * top.height()),
+            )
+        };
+        let centre = |rect: [f32; 4]| ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0);
+        let inside = |rect: [f32; 4], (x, y): (f32, f32)| x >= rect[0] && x <= rect[2] && y >= rect[1] && y <= rect[3];
+        let prompts = std::mem::take(&mut self.prompts);
+        for fill in &prompts {
+            let PromptCell::Fill(shape) = fill.cell else { continue };
+            let on = prompts.iter().filter(|sprite| !matches!(sprite.cell, PromptCell::Fill(_) | PromptCell::Outline(_)) && inside(fill.rect, centre(sprite.rect)));
+            let (mut button, mut way) = (None, None);
+            for sprite in on {
+                match sprite.cell {
+                    PromptCell::Letter(index) => {
+                        button = [PadState::A, PadState::B, PadState::X, PadState::Y, PadState::L, PadState::R].get(index as usize).copied();
+                    }
+                    PromptCell::Arrow => {
+                        let ((x, y), (cx, cy)) = (centre(sprite.rect), centre(fill.rect));
+                        way = Some(if (x - cx).abs() > (y - cy).abs() {
+                            if x < cx { PadState::LEFT } else { PadState::RIGHT }
+                        } else if y < cy {
+                            PadState::UP
+                        } else {
+                            PadState::DOWN
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            // a D-pad prompt w/o a letter, a face or shoulder button's w/ one
+            if shape != PromptShape::Cross && button.is_none() {
+                continue;
+            }
+            let key = format!("{:?}|{:?}", button.map(|b| b.bits()), way.map(|w| w.bits()));
+            let texture = self
+                .prompt_textures
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    let picture = crate::mercs3d_icons::prompt_picture(&wanted, button, way)?;
+                    let image = egui::ColorImage::from_rgba_unmultiplied([picture.width() as usize, picture.height() as usize], picture.as_raw());
+                    Some(ctx.load_texture(format!("mercs3d prompt {key}"), image, egui::TextureOptions::LINEAR))
+                })
+                .clone();
+            let Some(texture) = texture else { continue };
+            // the icon square in the shape's box, a little larger than the game's shape, as the art has its own margin
+            let rect = to_window(fill.rect);
+            let side = rect.width().max(rect.height()) * 1.15;
+            let [w, h] = texture.size().map(|n| n as f32);
+            let fit = side / w.max(h);
+            let size = Vec2::new(w * fit, h * fit);
+            let alpha = fill.alpha.clamp(0.0, 1.0);
+            painter.image(
+                texture.id(),
+                Rect::from_center_size(rect.center(), size),
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::from_white_alpha((alpha * 255.0) as u8),
+            );
+        }
+        self.prompts = prompts;
     }
 
     /// the weapon D-pad, its tiles the game's own grid cells: up and down the guns they'd switch to, left and right
@@ -1271,6 +1358,10 @@ impl Mercs {
         let Some(system) = system else { return requests };
         if self.mk.window_open {
             self.bindings_window(ctx);
+        }
+
+        if let Some(top) = top {
+            self.paint_prompts(ctx, top);
         }
 
         // the single screen layout's pieces of the bottom screen
@@ -1746,7 +1837,15 @@ impl Mercs {
                         }
                     })
                     .response
-                    .on_hover_text("The buttons the game shows (prompts like Break Free, and buttons in its text) drawn as this controller's, following your bindings. Needs the 3D drawn on the GPU.");
+                    .on_hover_text("The buttons the game shows drawn as this controller's, following your bindings. Prompts like Break Free are your icons drawn over the game at the window's resolution; buttons in the game's text are in its textures (those need the 3D drawn on the GPU).");
+                let hires_there = self.hires_dir.as_ref().is_some_and(|dir| dir.is_dir());
+                ui.add_enabled_ui(hires_there, |ui| {
+                    ui.checkbox(&mut self.settings.hires_hud, "High-res HUD")
+                        .on_hover_text("The match HUD's textures (score, timer, weapons, items, gauges, the minimap, the game's fonts) upscaled 4x, from the hud-hires folder in Zakuro's mercs3d folder. Your own texture pack still goes over it.");
+                });
+                if !hires_there {
+                    ui.label(RichText::new("No high-res HUD pack in the mercs3d folder.").weak());
+                }
                 ui.checkbox(&mut self.settings.skip_intro, "Skip the intro")
                     .on_hover_text("Starts on the main menu: the warning, the logos, \"press start\" and the title's menu go by on their own, fast forwarded. Any button stops it. Takes effect the next time the game starts.");
                 ui.checkbox(&mut self.settings.remove_blur, "Remove the game's blur")

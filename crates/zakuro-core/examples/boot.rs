@@ -243,6 +243,11 @@ fn main() {
     if let Ok(spec) = std::env::var("ZAKURO_MERCS_IMAGE") {
         system.gpu.set_image_cleanup(zakuro_gpu::raster::ImageCleanup { no_dither: spec.contains("clean"), no_blur: spec.contains("noblur") });
     }
+    // ZAKURO_MERCS_PROMPTS=1 takes the button prompts out of the picture and prints where they went (=show keeps them)
+    let prompts = std::env::var("ZAKURO_MERCS_PROMPTS").ok();
+    if prompts.is_some() {
+        system.gpu.set_take_prompts(true);
+    }
     let mercs_every: Option<u64> = std::env::var("ZAKURO_MERCS_EVERY").ok().and_then(|n| n.parse().ok());
     while frame < frames {
         // ZAKURO_MERCS_CAMSET=fov,distance,aim fov,aim distance,first person fov writes the camera each frame
@@ -361,6 +366,12 @@ fn main() {
                     zakuro_core::mercs3d::choose_start_point(&mut system, &points, choice);
                     println!("frame {frame} chose point {choice}");
                 }
+            }
+            if std::env::var_os("ZAKURO_MERCS_GUI").is_some() {
+                println!("frame {frame} gui instances:\n{}", zakuro_core::mercs3d::hud::probe_instances(&mut system));
+            }
+            if prompts.is_some() {
+                println!("frame {frame} prompts {:?}", system.gpu.take_prompts());
             }
             if std::env::var_os("ZAKURO_MERCS_INFO").is_some() {
                 println!("frame {frame} {:?} screen {:?} paused {}", zakuro_core::mercs3d::match_info(&mut system), zakuro_core::mercs3d::screen(&mut system), zakuro_core::mercs3d::match_paused(&mut system));

@@ -190,3 +190,29 @@ fn is_cockpit(mem: &mut Mem, unit: u32) -> bool {
     let Some(array) = mem.ptr(unit + INSTANCES) else { return false };
     (0..4).any(|index| mem.ptr(array + index * 4).is_some_and(|instance| mem.u32(instance + OWNER) == Some(unit)))
 }
+
+/// a research helper: every GUI instance in the heap (the two instance classes), w/ its owner, flags, place, scale
+/// and animation
+pub fn probe_instances(system: &mut crate::System) -> String {
+    let mut mem = Mem(system);
+    let found = std::cell::RefCell::new(Vec::new());
+    for vtable in [0x0085_C3EC, 0x0085_CBC8] {
+        scan_heap(&mut mem, vtable, |_, object| {
+            found.borrow_mut().push(object);
+            false
+        });
+    }
+    let mut text = String::new();
+    for object in found.into_inner() {
+        let owner = mem.u32(object + OWNER).unwrap_or(0);
+        let owner_vt = mem.u32(owner).unwrap_or(0);
+        let owner_class = mem.class_name(owner).unwrap_or_default();
+        let flags = mem.u32(object + FLAGS).unwrap_or(0);
+        let (x, y) = (mem.f32(object + POS).unwrap_or(0.0), mem.f32(object + POS + 4).unwrap_or(0.0));
+        let (sx, sy) = (mem.f32(object + SCALE).unwrap_or(0.0), mem.f32(object + SCALE + 4).unwrap_or(0.0));
+        let animation = mem.u32(object + ANIMATION).unwrap_or(0);
+        let words: Vec<String> = (0..0x40).map(|i| format!("{:08X}", mem.u32(object + 0xD0 + i * 4).unwrap_or(0))).collect();
+        text += &format!("{object:08X} owner {owner:08X} ({owner_vt:08X} {owner_class}) flags {flags:08X} pos {x:.1},{y:.1} scale {sx:.2},{sy:.2} anim {animation:X} | {}\n", words.join(" "));
+    }
+    text
+}
