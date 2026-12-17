@@ -475,3 +475,40 @@ impl Remap {
         aiming
     }
 }
+
+/// the player's facing quaternion's y and w (+0x50 x, +0x54 y, +0x58 z, +0x5C w): a turn about the vertical axis
+const PLAYER_FACING_Y: u32 = 0x54;
+const PLAYER_FACING_W: u32 = 0x5C;
+
+/// the local player's heading in radians (0 = +z), from its facing quaternion
+pub fn player_yaw(system: &mut crate::System) -> Option<f32> {
+    let mut mem = Mem(system);
+    let player = local_player(&mut mem)?;
+    let (y, w) = (mem.f32(player + PLAYER_FACING_Y)?, mem.f32(player + PLAYER_FACING_W)?);
+    Some(2.0 * y.atan2(w))
+}
+
+/// turns the local player by this many radians, its facing quaternion rewritten (the game builds the rest from it)
+pub fn turn_player(system: &mut crate::System, radians: f32) -> bool {
+    let Some(yaw) = player_yaw(system) else { return false };
+    let mut mem = Mem(system);
+    let Some(player) = local_player(&mut mem) else { return false };
+    let yaw = yaw + radians;
+    write(&mut mem, player + PLAYER_FACING_Y, (yaw / 2.0).sin());
+    write(&mut mem, player + PLAYER_FACING_W, (yaw / 2.0).cos());
+    true
+}
+
+/// the aim's pitch in radians (positive = down), while aiming
+pub fn aim_pitch(system: &mut crate::System) -> Option<f32> {
+    let mut mem = Mem(system);
+    let player = local_player(&mut mem)?;
+    mem.f32(player + PLAYER_AIM_PITCH)
+}
+
+pub fn set_aim_pitch(system: &mut crate::System, radians: f32) -> bool {
+    let mut mem = Mem(system);
+    let Some(player) = local_player(&mut mem) else { return false };
+    write(&mut mem, player + PLAYER_AIM_PITCH, radians);
+    true
+}

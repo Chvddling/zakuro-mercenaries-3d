@@ -170,6 +170,13 @@ pub fn screen(system: &mut crate::System) -> Screen {
     if paused { Screen::Other } else { Screen::Match }
 }
 
+/// a match's pause menu is up
+pub fn match_paused(system: &mut crate::System) -> bool {
+    let mut mem = mem::Mem(system);
+    let Some((cockpit, _, _)) = cockpit_map(&mut mem) else { return false };
+    mem.ptr(cockpit + 0x3C).and_then(|pause| mem.u32(pause + 0x158)).is_some_and(|flags| flags & 1 != 0)
+}
+
 /// the player on this console
 pub fn local_player(mem: &mut mem::Mem) -> Option<u32> {
     let manager = mem.ptr(S_PLAYER)?;

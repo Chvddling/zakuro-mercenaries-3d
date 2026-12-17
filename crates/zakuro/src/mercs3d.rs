@@ -127,6 +127,8 @@ pub struct MercsSettings {
     pub full_animation: bool,
     /// the boot goes straight to the main menu: warning, logos, "press start" and the title's menu passed by itself
     pub skip_intro: bool,
+    /// mouse and keyboard play in a match
+    pub mouse_keyboard: crate::mercs3d_mouse::MouseKeyboardSettings,
     /// the look of the game's button pictures, the prompts' letters and the button font
     pub button_icons: crate::mercs3d_icons::IconSet,
     /// the game's half pixel blur over each frame left out, it only softens and ghosts a picture drawn scaled
@@ -244,6 +246,7 @@ impl Default for MercsSettings {
             remove_blur: true,
             skip_intro: true,
             button_icons: crate::mercs3d_icons::IconSet::default(),
+            mouse_keyboard: crate::mercs3d_mouse::MouseKeyboardSettings::default(),
         }
     }
 }
@@ -312,6 +315,10 @@ pub struct Mercs {
     icons_made: Option<crate::mercs3d_icons::Wanted>,
     /// frames run since the game started
     ran: u64,
+    /// mouse and keyboard play
+    pub mk: crate::mercs3d_mouse::MouseKeyboard,
+    /// a match's pause menu is up
+    match_paused: bool,
     pub panel_open: bool,
     screen: Screen,
     dots: Vec<Dot>,
@@ -382,6 +389,8 @@ impl Mercs {
             pad_keys: None,
             icons_made: None,
             ran: 0,
+            mk: crate::mercs3d_mouse::MouseKeyboard::default(),
+            match_paused: false,
             // ZAKURO_MERCS_PANEL=1 opens the panel from the start, for looking at it w/o a keyboard
             panel_open: std::env::var_os("ZAKURO_MERCS_PANEL").is_some(),
             screen: Screen::Other,
@@ -457,6 +466,66 @@ impl Mercs {
     /// before each frame: the controller remapped for the game (type B, the aiming stick, R3 for Wesker's dash),
     /// and the camera, looking around and the other settings written into it. The right stick's click comes in as
     /// the Debug button, which the patched dash reads
+    /// mouse and keyboard play now: on, and in a match
+    pub fn plays_mouse_keyboard(&self) -> bool {
+        self.settings.mouse_keyboard.enabled && self.screen == Screen::Match
+    }
+
+    /// the cursor locked and hidden: playing w/ the mouse, nothing of ours over the game
+    pub fn wants_cursor_locked(&self) -> bool {
+        self.plays_mouse_keyboard() && !self.panel_open && !self.editing && !self.mk.window_open
+    }
+
+    /// a key for mouse and keyboard play, or for a binding waiting for one; true when it's taken
+    pub fn mk_key(&mut self, code: winit::keyboard::KeyCode, pressed: bool) -> bool {
+        if let Some(action) = self.mk.rebinding {
+            if pressed {
+                self.mk.rebinding = None;
+                if code != winit::keyboard::KeyCode::Escape {
+                    self.settings.mouse_keyboard.binds.insert(action, crate::mercs3d_mouse::Bind::Key(code));
+                    self.save();
+                }
+            }
+            return true;
+        }
+        let bound = self.settings.mouse_keyboard.binds.values().any(|bind| *bind == crate::mercs3d_mouse::Bind::Key(code));
+        if !self.plays_mouse_keyboard() {
+            // the pause key over the game's pause it brought up resumes
+            if pressed && self.mk.paused_here && self.match_paused && self.settings.mouse_keyboard.bind(crate::mercs3d_mouse::Action::Pause) == crate::mercs3d_mouse::Bind::Key(code) {
+                self.mk.start_taps = 12;
+                return true;
+            }
+            // a key let go after the match ended still lets go
+            if !pressed {
+                self.mk.key(code, false);
+            }
+            return false;
+        }
+        self.mk.key(code, pressed);
+        bound
+    }
+
+    /// a mouse button the same way
+    pub fn mk_button(&mut self, button: winit::event::MouseButton, pressed: bool) -> bool {
+        let bind = crate::mercs3d_mouse::Bind::Mouse(button);
+        if let Some(action) = self.mk.rebinding {
+            if pressed {
+                self.mk.rebinding = None;
+                self.settings.mouse_keyboard.binds.insert(action, bind);
+                self.save();
+            }
+            return true;
+        }
+        if !self.plays_mouse_keyboard() {
+            if !pressed {
+                self.mk.button(bind, false);
+            }
+            return false;
+        }
+        self.mk.button(bind, pressed);
+        true
+    }
+
     /// the frontend's bindings, for the button icons
     pub fn bindings(&mut self, pad: &crate::settings::PadButtons, keys: &crate::settings::Keys) {
         if self.pad_keys.as_ref().is_none_or(|(p, k)| p != pad || k != keys) {
@@ -498,6 +567,12 @@ impl Mercs {
         let in_match = self.screen == Screen::Match;
         let player = if in_match { self.player_now } else { None };
         let settings = self.settings.controls.clone();
+        // the pause key again, over the game's pause: START, to resume
+        if self.mk.start_taps > 0 {
+            self.mk.start_taps -= 1;
+            input.buttons |= PadState::START;
+
+        }
         let dpad = input.buttons & (PadState::UP | PadState::DOWN | PadState::LEFT | PadState::RIGHT);
         for (index, arm) in [PadState::UP, PadState::DOWN, PadState::LEFT, PadState::RIGHT].into_iter().enumerate() {
             if dpad.contains(arm) && !self.held_dpad.contains(arm) {
@@ -506,7 +581,6 @@ impl Mercs {
         }
         self.held_dpad = dpad;
         let (right_x, right_y) = (input.c_stick_x, input.c_stick_y);
-        let walk_stick = input.circle_x.hypot(input.circle_y);
         let remap = controls::RemapSettings {
             type_b: settings.type_b,
             re5_aim: settings.re5_aim,
@@ -520,9 +594,21 @@ impl Mercs {
             self.applied_aim_speed = Some(aim_speed);
         }
 
+        // mouse and keyboard: the look is the mouse's while the right stick rests
+        let look_free = right_x.hypot(right_y) < 0.3;
+        if self.plays_mouse_keyboard() {
+            let mk = self.settings.mouse_keyboard.clone();
+            let vertical = self.settings.camera.look_vertical;
+            self.mk.step(system, input, &mk, player, settings.dpad_prompts, look_free, vertical);
+        } else if self.mk.active {
+            self.mk.stop(system);
+        }
+        let mouse_looks = self.mk.active && look_free;
+        let walk_stick = input.circle_x.hypot(input.circle_y);
+
         // RE5's look around and aim start (controls::Re5Look): the stick's place is the view's angle, eased there
         // and back; when the gun comes up the player turns to where the camera looked
-        if settings.right_stick_look && in_match {
+        if settings.right_stick_look && in_match && !mouse_looks {
             let camera = &self.settings.camera;
             let look = controls::LookSettings {
                 sideways_degrees: camera.look_sideways,
@@ -601,6 +687,7 @@ impl Mercs {
             self.applied_sixty = Some(self.settings.sixty);
         }
         self.screen = game::screen(system);
+        self.match_paused = self.screen == Screen::Other && zakuro_core::mercs3d::match_paused(system);
         self.player_now = (self.screen == Screen::Match).then(|| controls::player_now(system)).flatten();
         let now = Instant::now();
         let wall = self.last_update.map_or(0.0, |last| now.duration_since(last).as_secs_f64().min(0.1));
@@ -846,6 +933,9 @@ impl Mercs {
     pub fn ui(&mut self, ctx: &egui::Context, system: Option<&mut System>, top: Option<Rect>, bottom: Option<Rect>, fps: f32, paused: bool) -> Vec<Request> {
         let mut requests = Vec::new();
         let Some(system) = system else { return requests };
+        if self.mk.window_open {
+            self.bindings_window(ctx);
+        }
 
         // the single screen layout's pieces of the bottom screen
         if let (Some(top), Some((pixels, width, height))) = (top, self.bottom_pixels.take()) {
@@ -901,6 +991,55 @@ impl Mercs {
             self.panel(ctx, system, fps, paused, &mut requests);
         }
         requests
+    }
+
+    /// the mouse and keyboard bindings: each action's key or button, clicked to take the next one pressed
+    fn bindings_window(&mut self, ctx: &egui::Context) {
+        use crate::mercs3d_mouse::Action;
+        let mut open = true;
+        let mut changed = false;
+        egui::Window::new("Mouse and keyboard bindings").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label("Click a binding, then press the key or mouse button for it. Escape leaves it as it was.");
+            ui.add_space(4.0);
+            egui::Grid::new("mercs3d bindings").num_columns(2).spacing([24.0, 4.0]).striped(true).show(ui, |ui| {
+                for action in Action::ALL {
+                    ui.label(action.label());
+                    let waiting = self.mk.rebinding == Some(action);
+                    let text = if waiting { "press a key…".to_owned() } else { self.settings.mouse_keyboard.bind(action).name() };
+                    let used_twice = !waiting
+                        && Action::ALL.iter().filter(|other| self.settings.mouse_keyboard.bind(**other) == self.settings.mouse_keyboard.bind(action)).count() > 1;
+                    let button = egui::Button::new(if used_twice { RichText::new(text).color(Color32::from_rgb(255, 170, 60)) } else { RichText::new(text) })
+                        .min_size(Vec2::new(140.0, 0.0))
+                        .selected(waiting);
+                    let response = ui.add(button);
+                    let response = if used_twice { response.on_hover_text("Bound to another action too") } else { response };
+                    if response.clicked() {
+                        self.mk.rebinding = Some(action);
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new("Grabbed, the movement keys answer the prompts: up/left/down/right as the D-pad's (or the face buttons), left and right also as L and R.").weak().size(11.0));
+            ui.horizontal(|ui| {
+                if ui.button("Default bindings").clicked() {
+                    self.settings.mouse_keyboard.binds = crate::mercs3d_mouse::MouseKeyboardSettings::default().binds;
+                    self.mk.rebinding = None;
+                    changed = true;
+                }
+                if ui.button("Done").clicked() {
+                    self.mk.window_open = false;
+                    self.mk.rebinding = None;
+                }
+            });
+        });
+        if !open {
+            self.mk.window_open = false;
+            self.mk.rebinding = None;
+        }
+        if changed {
+            self.save();
+        }
     }
 
     /// the layout editor over the top screen: every piece a box, dragged to move, its corner dragged to resize
@@ -1168,6 +1307,23 @@ impl Mercs {
                         .on_hover_text("0 is the stick as it is; higher, the aim catches up to the stick more slowly.");
                 }
                 ui.label(RichText::new("R3: Wesker's dash (needs the new code.ips)").weak().size(11.0));
+            });
+            egui::CollapsingHeader::new("Mouse and keyboard").default_open(true).show(ui, |ui| {
+                let mk = &mut self.settings.mouse_keyboard;
+                ui.checkbox(&mut mk.enabled, "Play with mouse and keyboard during matches")
+                    .on_hover_text("WASD moves, the mouse turns and looks, right click aims, left click shoots. The cursor is locked during a match (F2 frees it). Menus keep the usual keyboard keys.");
+                ui.add_enabled_ui(mk.enabled, |ui| {
+                    ui.add(egui::Slider::new(&mut mk.turn_sensitivity, 0.1..=10.0).clamping(egui::SliderClamping::Never).max_decimals(2).text("turning sensitivity"))
+                        .on_hover_text("Turning and looking up and down when not aiming. Click the number to type a value.");
+                    ui.add(egui::Slider::new(&mut mk.aim_sensitivity, 0.1..=10.0).clamping(egui::SliderClamping::Never).max_decimals(2).text("aiming sensitivity"))
+                        .on_hover_text("Moving the aim. Click the number to type a value.");
+                    mk.turn_sensitivity = mk.turn_sensitivity.max(0.01);
+                    mk.aim_sensitivity = mk.aim_sensitivity.max(0.01);
+                    ui.checkbox(&mut mk.invert_y, "Invert up and down");
+                    if ui.button("Bindings…").clicked() {
+                        self.mk.window_open = true;
+                    }
+                });
             });
             egui::CollapsingHeader::new("Camera").default_open(true).show(ui, |ui| {
                 let camera = &mut self.settings.camera;

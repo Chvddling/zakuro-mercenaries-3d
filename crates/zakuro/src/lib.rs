@@ -12,6 +12,7 @@ mod menus;
 mod mercs3d;
 mod mercs3d_icons;
 mod mercs3d_icons_table;
+mod mercs3d_mouse;
 mod microphone;
 mod present;
 mod pro_controller;
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
@@ -138,6 +139,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         fast_forward_key: false,
         fast_forwarding: false,
         focused: true,
+        cursor_locked: false,
         next_shown: Instant::now(),
         stop: false,
         camera: None,
@@ -457,6 +459,8 @@ struct App {
     fast_forward_key: bool,
     /// whether the window is in front, for --focus-pad
     focused: bool,
+    /// the cursor locked in the window and hidden, for mouse and keyboard play
+    cursor_locked: bool,
     /// the game runs as fast as it can, its sound left out
     fast_forwarding: bool,
     /// when fast forward shows its next frame, on a grid at the console's frame rate
@@ -604,6 +608,9 @@ impl ApplicationHandler for App {
                 self.fast_forward_key = false;
                 self.blow(false);
                 self.keyboard.release();
+                if let Some(mercs) = &mut self.mercs {
+                    mercs.mk.release();
+                }
             }
             WindowEvent::Resized(size) => {
                 if let Some(backend) = &mut self.backend {
@@ -612,6 +619,16 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } => self.key(event, consumed),
             WindowEvent::MouseInput { state, button, .. } => {
+                // mouse and keyboard play takes the buttons while the cursor's locked, and a binding waiting for one
+                let pressed = state == ElementState::Pressed;
+                if let Some(mercs) = &mut self.mercs {
+                    let rebinding = mercs.mk.rebinding.is_some();
+                    if rebinding || (self.cursor_locked && !self.menus.over_game()) || !pressed {
+                        if mercs.mk_button(button, pressed) && pressed {
+                            return;
+                        }
+                    }
+                }
                 if button == MouseButton::Left {
                     self.mouse_down = state == ElementState::Pressed && !self.pointer_taken(consumed);
                     self.touch();
@@ -629,6 +646,15 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => self.step(event_loop),
             _ => {}
+        }
+    }
+
+    /// the mouse's raw movement, for turning and aiming w/ it
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let (DeviceEvent::MouseMotion { delta }, true) = (event, self.cursor_locked) {
+            if let Some(mercs) = &mut self.mercs {
+                mercs.mk.motion(delta.0, delta.1);
+            }
         }
     }
 
@@ -859,6 +885,19 @@ impl App {
             }
             return;
         }
+        // mouse and keyboard play: its keys go to it, not to the keyboard's pad, while a match plays
+        if let Some(mercs) = &mut self.mercs {
+            let over = self.menus.over_game() || consumed || self.gui.as_ref().is_some_and(Gui::wants_keyboard);
+            if mercs.mk.rebinding.is_some() || !over || !pressed {
+                if !event.repeat || !pressed {
+                    if mercs.mk_key(code, pressed) && pressed {
+                        return;
+                    }
+                } else if mercs.plays_mouse_keyboard() && mercs.settings.mouse_keyboard.binds.values().any(|bind| *bind == mercs3d_mouse::Bind::Key(code)) {
+                    return;
+                }
+            }
+        }
         if code == KeyCode::Tab && !event.repeat && !self.settings.keys.binds(KeyCode::Tab) {
             // fast forward while it's held
             self.fast_forward_key = pressed && self.game.is_some();
@@ -916,6 +955,37 @@ impl App {
                 self.keyboard.release();
             }
         }
+    }
+
+    /// the cursor locked and hidden while mouse and keyboard play has a match, freed over anything else
+    fn lock_cursor(&mut self) {
+        let Some(window) = &self.window else { return };
+        let lock = self.focused
+            && !self.paused
+            && self.game.is_some()
+            && !self.menus.over_game()
+            && self.mercs.as_ref().is_some_and(|mercs| mercs.wants_cursor_locked());
+        if lock == self.cursor_locked {
+            return;
+        }
+        if lock {
+            let grabbed = window
+                .set_cursor_grab(winit::window::CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(winit::window::CursorGrabMode::Confined));
+            if let Err(error) = grabbed {
+                log::warn!("could not lock the cursor for mouse and keyboard play: {error}");
+            }
+            window.set_cursor_visible(false);
+        } else {
+            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+            window.set_cursor_visible(true);
+            if let Some(mercs) = &mut self.mercs {
+                mercs.mk.release();
+            }
+            self.mouse_down = false;
+        }
+        log::info!("cursor {} for mouse and keyboard play", if lock { "locked" } else { "freed" });
+        self.cursor_locked = lock;
     }
 
     /// is the pointer busy w/ something other than the game
@@ -1390,6 +1460,7 @@ impl App {
         self.library.poll();
         self.poll_jobs();
         self.poll_gamepads();
+        self.lock_cursor();
         // a room that went away takes the game's local wireless w/ it
         if self.room.as_ref().is_some_and(|room| !room.open()) {
             self.leave_room();

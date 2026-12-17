@@ -264,6 +264,18 @@ fn main() {
         // ZAKURO_MERCS_LOD=1 full enemy animation at any distance, ZAKURO_MERCS_MELEE=1 the melee gate on
         if std::env::var_os("ZAKURO_MERCS_LOD").is_some() { zakuro_core::mercs3d::controls::set_animation_lod(&mut system, true); }
         if std::env::var_os("ZAKURO_MERCS_MELEE").is_some() { zakuro_core::mercs3d::controls::set_melee_gate(&mut system, true); }
+        // ZAKURO_MERCS_TURN=degrees a frame turns the player by writing its facing, ZAKURO_MERCS_PITCH=degrees a frame
+        // moves the aim's pitch (both from ZAKURO_MERCS_TURN_FROM on)
+        if frame >= std::env::var("ZAKURO_MERCS_TURN_FROM").ok().and_then(|f| f.parse().ok()).unwrap_or(0u64) {
+            if let Some(degrees) = std::env::var("ZAKURO_MERCS_TURN").ok().and_then(|d| d.parse::<f32>().ok()) {
+                zakuro_core::mercs3d::controls::turn_player(&mut system, degrees.to_radians());
+            }
+            if let Some(degrees) = std::env::var("ZAKURO_MERCS_PITCH").ok().and_then(|d| d.parse::<f32>().ok()) {
+                if let Some(pitch) = zakuro_core::mercs3d::controls::aim_pitch(&mut system) {
+                    zakuro_core::mercs3d::controls::set_aim_pitch(&mut system, pitch + degrees.to_radians());
+                }
+            }
+        }
         // ZAKURO_MERCS_TITLE=1 prints the title's state and phase when they change
         if std::env::var_os("ZAKURO_MERCS_TITLE").is_some() {
             if title.is_none() && frame % 30 == 0 {
