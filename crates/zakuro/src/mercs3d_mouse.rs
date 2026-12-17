@@ -214,8 +214,10 @@ impl MouseKeyboardSettings {
 
 /// a degree a count at sensitivity 10
 const DEGREES_PER_COUNT: f32 = 0.1;
-/// how far the aim goes up and down, in degrees
-const AIM_PITCH_LIMIT: f32 = 70.0;
+/// how far the aim goes up and down w/o the camera's own limits, in degrees
+const AIM_PITCH_LIMIT: f32 = 60.0;
+/// how much of the way back to level the view goes each frame after aiming (at 60 frames a second)
+const LEVEL_EASE: f32 = 0.12;
 
 /// a frame of mouse and keyboard play, for replays: the actions held and pressed (bits in Action::ALL's order), the
 /// mouse's movement
@@ -236,6 +238,8 @@ pub struct MouseKeyboard {
     motion: (f64, f64),
     /// the look's pitch, radians, positive looking down
     look_pitch: f32,
+    /// easing back to level after aiming
+    leveling: bool,
     was_aiming: bool,
     /// a gun asked for by its number: the slot, frames left trying
     weapon_wanted: Option<(u32, u32)>,
@@ -320,6 +324,7 @@ impl MouseKeyboard {
     /// what carries from frame to frame forgotten, so a recording and its playback start alike
     pub fn reset_play(&mut self) {
         self.look_pitch = 0.0;
+        self.leveling = false;
         self.was_aiming = false;
         self.weapon_wanted = None;
         self.tap = 0;
@@ -434,9 +439,11 @@ impl MouseKeyboard {
         let aim = settings.aim_sensitivity * DEGREES_PER_COUNT;
         if aiming {
             controls::turn_player(system, -(dx * aim).to_radians());
-            if let Some(pitch) = controls::aim_pitch(system) {
-                let limit = AIM_PITCH_LIMIT.to_radians();
-                controls::set_aim_pitch(system, (pitch + (dy * aim).to_radians()).clamp(-limit, limit));
+            if let Some(pitch) = controls::aim_pitch(system).filter(|_| dy != 0.0) {
+                // the gun and the aiming camera together, as far as the game lets the stick take them
+                let fallback = AIM_PITCH_LIMIT.to_radians();
+                let (low, high) = controls::aim_pitch_limits(system).unwrap_or((-fallback, fallback));
+                controls::set_aim_pitch(system, (pitch + (dy * aim).to_radians()).clamp(low, high));
             }
         } else if player.is_some() {
             controls::turn_player(system, -(dx * turn).to_radians());
@@ -449,10 +456,19 @@ impl MouseKeyboard {
                     self.look_pitch = 0.0;
                 }
             } else if self.was_aiming {
-                // the gun down, the view stays where it aimed
+                // the gun down, the view starts from where it aimed and eases back to level
                 self.look_pitch = controls::aim_pitch(system).unwrap_or(0.0).clamp(-limit, limit);
-            } else {
+                self.leveling = true;
+            } else if dy != 0.0 {
+                // the mouse takes the view over again
+                self.leveling = false;
                 self.look_pitch = (self.look_pitch + (dy * turn).to_radians()).clamp(-limit, limit);
+            } else if self.leveling {
+                self.look_pitch *= 1.0 - LEVEL_EASE;
+                if self.look_pitch.abs() < 0.002 {
+                    self.look_pitch = 0.0;
+                    self.leveling = false;
+                }
             }
             controls::set_look_angles(system, true, self.look_pitch, 0.0);
         }

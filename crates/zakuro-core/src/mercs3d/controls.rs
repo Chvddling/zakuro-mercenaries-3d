@@ -506,9 +506,34 @@ pub fn aim_pitch(system: &mut crate::System) -> Option<f32> {
     mem.f32(player + PLAYER_AIM_PITCH)
 }
 
+/// the aim's pitch, radians, positive down: the player's (+0xE48, where the gun points) and the third person
+/// camera's (its controller +0x194, where the aiming camera looks), which the game moves together from the stick
 pub fn set_aim_pitch(system: &mut crate::System, radians: f32) -> bool {
     let mut mem = Mem(system);
     let Some(player) = local_player(&mut mem) else { return false };
     write(&mut mem, player + PLAYER_AIM_PITCH, radians);
+    if let Some(controller) = camera(&mut mem, TPS_CAMERA_VTABLE).and_then(|camera| mem.ptr(camera + 0x48)) {
+        write(&mut mem, controller + CAMERA_AIM_PITCH, radians);
+    }
     true
+}
+
+/// the camera controller's aim pitch, following the player's while aiming
+const CAMERA_AIM_PITCH: u32 = 0x194;
+
+/// how far the aim goes up and down, radians (negative up): the aiming camera element's PitchMin and PitchMax
+/// (+0x8C/+0xA4, degrees; -60 and 60 for the guns)
+pub fn aim_pitch_limits(system: &mut crate::System) -> Option<(f32, f32)> {
+    let mut mem = Mem(system);
+    let camera = camera(&mut mem, TPS_CAMERA_VTABLE)?;
+    let index = mem.u32(camera + 0x90)?;
+    let resource = mem.ptr(camera + 0xA4)?;
+    let count = mem.u32(resource + 0x64)?;
+    (index < count).then_some(())?;
+    let list = mem.ptr(resource + 0x70)?;
+    let element = mem.ptr(list + index * 4)?;
+    let (low, high) = (mem.f32(element + 0x8C)?, mem.f32(element + 0xA4)?);
+    (-90.0..0.0).contains(&low).then_some(())?;
+    (0.0..=90.0).contains(&high).then_some(())?;
+    Some((low.to_radians(), high.to_radians()))
 }
