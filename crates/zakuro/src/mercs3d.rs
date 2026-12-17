@@ -300,6 +300,14 @@ pub enum Request {
     Toast(String),
     /// start the game again (after the save file changed under it)
     Reset,
+    /// the game was set to another state (a replay began or ended): the sound and the pacing start over
+    StateChanged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelTab {
+    Settings,
+    Replays,
 }
 
 pub struct Mercs {
@@ -319,6 +327,14 @@ pub struct Mercs {
     pub mk: crate::mercs3d_mouse::MouseKeyboard,
     /// a match's pause menu is up
     match_paused: bool,
+    /// match replays: recording the match, the list, the one being watched
+    pub replays: crate::mercs3d_replay::Replays,
+    tab: PanelTab,
+    /// the replay whose name and note are being edited, and the one asked about deleting
+    editing_replay: Option<usize>,
+    deleting_replay: Option<usize>,
+    /// where the seek bar's being dragged to
+    seek_drag: Option<u64>,
     pub panel_open: bool,
     screen: Screen,
     dots: Vec<Dot>,
@@ -391,6 +407,11 @@ impl Mercs {
             ran: 0,
             mk: crate::mercs3d_mouse::MouseKeyboard::default(),
             match_paused: false,
+            replays: crate::mercs3d_replay::Replays::new(data_dir.as_deref()),
+            tab: PanelTab::Settings,
+            editing_replay: None,
+            deleting_replay: None,
+            seek_drag: None,
             // ZAKURO_MERCS_PANEL=1 opens the panel from the start, for looking at it w/o a keyboard
             panel_open: std::env::var_os("ZAKURO_MERCS_PANEL").is_some(),
             screen: Screen::Other,
@@ -431,6 +452,10 @@ impl Mercs {
     }
 
     fn save(&self) {
+        // a replay's settings stand in for the player's while it plays
+        if self.replays.playing() {
+            return;
+        }
         if let Some(path) = &self.path {
             self.settings.save(path);
         }
@@ -473,7 +498,7 @@ impl Mercs {
 
     /// the cursor locked and hidden: playing w/ the mouse, nothing of ours over the game
     pub fn wants_cursor_locked(&self) -> bool {
-        self.plays_mouse_keyboard() && !self.panel_open && !self.editing && !self.mk.window_open
+        !self.replays.playing() && self.plays_mouse_keyboard() && !self.panel_open && !self.editing && !self.mk.window_open
     }
 
     /// a key for mouse and keyboard play, or for a binding waiting for one; true when it's taken
@@ -489,6 +514,10 @@ impl Mercs {
             return true;
         }
         let bound = self.settings.mouse_keyboard.binds.values().any(|bind| *bind == crate::mercs3d_mouse::Bind::Key(code));
+        // a replay plays its own keys
+        if self.replays.playing() {
+            return false;
+        }
         if !self.plays_mouse_keyboard() {
             // the pause key over the game's pause it brought up resumes
             if pressed && self.mk.paused_here && self.match_paused && self.settings.mouse_keyboard.bind(crate::mercs3d_mouse::Action::Pause) == crate::mercs3d_mouse::Bind::Key(code) {
@@ -515,6 +544,9 @@ impl Mercs {
                 self.save();
             }
             return true;
+        }
+        if self.replays.playing() {
+            return false;
         }
         if !self.plays_mouse_keyboard() {
             if !pressed {
@@ -564,15 +596,33 @@ impl Mercs {
                 self.intro = None;
             }
         }
-        let in_match = self.screen == Screen::Match;
-        let player = if in_match { self.player_now } else { None };
-        let settings = self.settings.controls.clone();
         // the pause key again, over the game's pause: START, to resume
         if self.mk.start_taps > 0 {
             self.mk.start_taps -= 1;
             input.buttons |= PadState::START;
-
         }
+        // the frame's input recorded, or a replay's in its place
+        loop {
+            let frame = crate::mercs3d_replay::Frame { input: *input, mk: self.mk.snapshot(&self.settings.mouse_keyboard) };
+            match self.replays.before_frame(system, &frame, &self.settings) {
+                crate::mercs3d_replay::Step::Live => break,
+                crate::mercs3d_replay::Step::Play(frame, settings) => {
+                    if let Some(settings) = *settings {
+                        self.settings = settings;
+                    }
+                    *input = frame.input;
+                    self.mk.restore(frame.mk, &self.settings.mouse_keyboard);
+                    break;
+                }
+                crate::mercs3d_replay::Step::Reloaded => {
+                    self.read_screen(system);
+                    self.replay_reset();
+                }
+            }
+        }
+        let in_match = self.screen == Screen::Match;
+        let player = if in_match { self.player_now } else { None };
+        let settings = self.settings.controls.clone();
         let dpad = input.buttons & (PadState::UP | PadState::DOWN | PadState::LEFT | PadState::RIGHT);
         for (index, arm) in [PadState::UP, PadState::DOWN, PadState::LEFT, PadState::RIGHT].into_iter().enumerate() {
             if dpad.contains(arm) && !self.held_dpad.contains(arm) {
@@ -679,6 +729,241 @@ impl Mercs {
         }
     }
 
+    /// which screen the game's on, and the player, read from the game
+    fn read_screen(&mut self, system: &mut System) {
+        self.screen = game::screen(system);
+        self.match_paused = self.screen == Screen::Other && zakuro_core::mercs3d::match_paused(system);
+        self.player_now = (self.screen == Screen::Match).then(|| controls::player_now(system)).flatten();
+        // while the starting points wait for the players, the match is still loading, the old cockpit left up
+        if self.screen == Screen::Match && game::start_points(system).is_some_and(|(_, _, points)| points.iter().all(|point| !point.used)) {
+            self.screen = Screen::Other;
+        }
+    }
+
+    /// what the controls carry from frame to frame, set the same way a recording starts and its playback does
+    fn replay_reset(&mut self) {
+        self.remap = controls::Remap::default();
+        self.look = controls::Re5Look::default();
+        self.mk.reset_play();
+        self.mk.active = false;
+        self.moving = 0.0;
+        self.running = 0.0;
+        self.frames = 0;
+        self.applied_aim_speed = None;
+        self.applied_camera = false;
+        self.applied_look = false;
+        self.applied_animation = None;
+        self.applied_melee = None;
+        self.applied_sixty = None;
+    }
+
+    /// a save state was loaded: no recording goes on, a replay being watched stops where it is
+    pub fn state_loaded(&mut self) {
+        self.replays.interrupted();
+        if let Some(playback) = self.replays.playback.take() {
+            self.settings = playback.own_settings;
+        }
+        self.replay_reset();
+    }
+
+    /// how fast the frontend should run while a replay plays
+    pub fn replay_pace(&self) -> Option<crate::mercs3d_replay::Pace> {
+        self.replays.pace()
+    }
+
+    fn watch_replay(&mut self, system: &mut System, index: usize, requests: &mut Vec<Request>) {
+        let Some(entry) = self.replays.list.get(index).cloned() else { return };
+        match self.replays.watch(system, &entry, &self.settings) {
+            Ok(()) => {
+                self.read_screen(system);
+                self.replay_reset();
+                self.panel_open = false;
+                requests.push(Request::StateChanged);
+                log::info!("replay: watching {}", entry.dir.display());
+            }
+            Err(error) => requests.push(Request::Toast(format!("The replay can't be played: {error}"))),
+        }
+    }
+
+    fn stop_replay(&mut self, system: &mut System, requests: &mut Vec<Request>) {
+        if let Some(settings) = self.replays.stop_watching(system) {
+            self.settings = settings;
+            self.read_screen(system);
+            self.replay_reset();
+            self.seek_drag = None;
+            requests.push(Request::StateChanged);
+        }
+    }
+
+    /// the Replays tab: the saved replays, newest first
+    fn replays_tab(&mut self, ui: &mut egui::Ui, system: &mut System, requests: &mut Vec<Request>) {
+        ui.label("A replay is saved when a match ends on the results screen: time up with a rank, or every enemy down. Dying, quitting, restarting or loading a state drops it.");
+        ui.horizontal(|ui| {
+            if self.replays.recording.is_some() {
+                ui.label(RichText::new("● Recording this match").color(Color32::from_rgb(230, 70, 60)));
+            }
+            if let Some(root) = self.replays.root().map(Path::to_owned) {
+                if ui.button("Open the replays folder").clicked() {
+                    match std::fs::create_dir_all(&root) {
+                        Ok(()) => crate::show_folder(&root),
+                        Err(error) => requests.push(Request::Toast(format!("The replays folder can't be made: {error}"))),
+                    }
+                }
+            }
+            if ui.button("Refresh").clicked() {
+                self.replays.refresh();
+            }
+        });
+        ui.separator();
+        if self.replays.list.is_empty() {
+            ui.label(RichText::new("No replays yet.").weak());
+            return;
+        }
+        let mut watch = None;
+        let mut delete = None;
+        let mut save_meta = None;
+        let playing = self.replays.playing();
+        egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() * 0.7).show(ui, |ui| {
+            for (index, entry) in self.replays.list.iter_mut().enumerate() {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let meta = &mut entry.meta;
+                    ui.label(RichText::new(meta.title()).strong());
+                    // the default title already says who and where
+                    if !meta.name.is_empty() {
+                        ui.label(meta_default_title(meta));
+                    }
+                    let seconds = meta.seconds.max(0.0) as u32;
+                    let when = chrono::DateTime::from_timestamp(meta.recorded, 0)
+                        .map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+                        .unwrap_or_default();
+                    ui.label(RichText::new(format!("Score {} · {}:{:02} · {when} · {:.0} MB", meta.score, seconds / 60, seconds % 60, entry.size as f64 / 1e6)).weak());
+                    if !meta.note.is_empty() && self.editing_replay != Some(index) {
+                        ui.label(RichText::new(&meta.note).italics());
+                    }
+                    if self.editing_replay == Some(index) {
+                        ui.horizontal(|ui| {
+                            ui.label("Name");
+                            let hint = meta_default_title(meta);
+                            ui.add(egui::TextEdit::singleline(&mut meta.name).hint_text(hint));
+                        });
+                        ui.label("Note");
+                        ui.add(egui::TextEdit::multiline(&mut meta.note).desired_rows(2));
+                        if ui.button("Done").clicked() {
+                            save_meta = Some(index);
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!playing, egui::Button::new("▶ Watch")).clicked() {
+                            watch = Some(index);
+                        }
+                        if self.editing_replay != Some(index) && ui.button("Rename / note").clicked() {
+                            self.editing_replay = Some(index);
+                        }
+                        if self.deleting_replay == Some(index) {
+                            ui.label("Delete it?");
+                            if ui.button("Delete").clicked() {
+                                delete = Some(index);
+                            }
+                            if ui.button("Keep").clicked() {
+                                self.deleting_replay = None;
+                            }
+                        } else if ui.add_enabled(!playing, egui::Button::new("Delete")).clicked() {
+                            self.deleting_replay = Some(index);
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(index) = save_meta {
+            self.editing_replay = None;
+            if let Some(entry) = self.replays.list.get(index) {
+                if let Err(error) = entry.save_meta() {
+                    requests.push(Request::Toast(format!("The replay's name couldn't be saved: {error}")));
+                }
+            }
+        }
+        if let Some(index) = delete {
+            self.deleting_replay = None;
+            self.editing_replay = None;
+            if let Err(error) = self.replays.delete(index) {
+                requests.push(Request::Toast(format!("The replay couldn't be deleted: {error}")));
+            }
+        }
+        if let Some(index) = watch {
+            self.watch_replay(system, index, requests);
+        }
+    }
+
+    /// the controls of the replay being watched: where it is, the seek bar, the speed
+    fn replay_window(&mut self, ctx: &egui::Context, system: &mut System, requests: &mut Vec<Request>) {
+        let Some(playback) = &mut self.replays.playback else { return };
+        let fps = if self.settings.sixty { 60.0 } else { 30.0 };
+        let clock = |frame: u64| {
+            let seconds = (frame as f32 / fps) as u32;
+            format!("{}:{:02}", seconds / 60, seconds % 60)
+        };
+        let mut stop = false;
+        let mut restart = false;
+        egui::Window::new("Replay")
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -12.0))
+            .title_bar(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.set_width(560.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(playback.entry.meta.title()).strong());
+                    if playback.seeking() {
+                        ui.spinner();
+                        ui.label("Seeking…");
+                    } else if playback.ended() {
+                        ui.label("The end");
+                    }
+                });
+                let total = playback.frames();
+                let mut at = self.seek_drag.unwrap_or(playback.at.min(total));
+                ui.horizontal(|ui| {
+                    ui.label(format!("{} / {}", clock(at), clock(total)));
+                    ui.spacing_mut().slider_width = 440.0;
+                    let response = ui.add(egui::Slider::new(&mut at, 0..=total).show_value(false));
+                    if response.dragged() || response.changed() {
+                        self.seek_drag = Some(at);
+                    }
+                    if response.drag_stopped() || response.clicked() || (response.changed() && !response.dragged()) {
+                        playback.seek(at);
+                        self.seek_drag = None;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let label = if playback.paused || playback.ended() { "▶ Play" } else { "⏸ Pause" };
+                    if ui.button(label).clicked() {
+                        if playback.ended() {
+                            restart = true;
+                        } else {
+                            playback.paused = !playback.paused;
+                        }
+                    }
+                    ui.separator();
+                    for speed in [0.5, 1.0, 2.0, 4.0] {
+                        ui.selectable_value(&mut playback.speed, speed, format!("{speed}x"));
+                    }
+                    ui.separator();
+                    if ui.button("⟲ Start over").clicked() {
+                        restart = true;
+                    }
+                    if ui.button("✖ Exit replay").clicked() {
+                        stop = true;
+                    }
+                });
+            });
+        if restart {
+            self.replays.restart();
+        }
+        if stop {
+            self.stop_replay(system, requests);
+        }
+    }
+
     /// after each frame the game ran
     pub fn update(&mut self, system: &mut System) -> Vec<Request> {
         let mut requests = Vec::new();
@@ -686,17 +971,17 @@ impl Mercs {
             game::set_sixty(system, self.settings.sixty);
             self.applied_sixty = Some(self.settings.sixty);
         }
-        self.screen = game::screen(system);
-        self.match_paused = self.screen == Screen::Other && zakuro_core::mercs3d::match_paused(system);
-        self.player_now = (self.screen == Screen::Match).then(|| controls::player_now(system)).flatten();
         let now = Instant::now();
         let wall = self.last_update.map_or(0.0, |last| now.duration_since(last).as_secs_f64().min(0.1));
         self.last_update = Some(now);
-
         self.check_start(system);
-        // while the starting points wait for the players, the match is still loading, the old cockpit left up
-        if self.screen == Screen::Match && game::start_points(system).is_some_and(|(_, _, points)| points.iter().all(|point| !point.used)) {
-            self.screen = Screen::Other;
+        self.read_screen(system);
+        // a match starting is recorded from here on, from the same start a playback has
+        if self.replays.after_frame(system, self.screen, self.match_paused) {
+            self.replay_reset();
+        }
+        if let Some(notice) = self.replays.notice.take() {
+            requests.push(Request::Toast(notice));
         }
 
         let in_match = self.screen == Screen::Match;
@@ -987,6 +1272,9 @@ impl Mercs {
             self.debug_overlay(ctx);
         }
         self.spawn_window(ctx, system);
+        if self.replays.playing() {
+            self.replay_window(ctx, system, &mut requests);
+        }
         if self.panel_open {
             self.panel(ctx, system, fps, paused, &mut requests);
         }
@@ -1270,6 +1558,20 @@ impl Mercs {
         let melee_gate = controls::has_melee_gate(system);
         let look_hook = controls::has_look_hook(system);
         egui::Window::new("Mercenaries 3D").open(&mut open).default_width(380.0).show(ctx, |ui| {
+          ui.horizontal(|ui| {
+              ui.selectable_value(&mut self.tab, PanelTab::Settings, "Settings");
+              ui.selectable_value(&mut self.tab, PanelTab::Replays, format!("Replays ({})", self.replays.list.len()));
+          });
+          ui.separator();
+          if self.tab == PanelTab::Replays {
+              self.replays_tab(ui, system, requests);
+              return;
+          }
+          if self.replays.playing() {
+              ui.label(RichText::new("A replay is playing: these are the settings it was recorded with.").weak());
+          }
+          let playing = self.replays.playing();
+          ui.add_enabled_ui(!playing, |ui| {
           egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.8).show(ui, |ui| {
             egui::CollapsingHeader::new("Controls").default_open(true).show(ui, |ui| {
                 let controls = &mut self.settings.controls;
@@ -1474,6 +1776,7 @@ impl Mercs {
                 });
             });
           });
+          });
         });
         if !open {
             self.panel_open = false;
@@ -1487,6 +1790,11 @@ impl Mercs {
             self.save();
         }
     }
+}
+
+/// a replay's title w/o the player's own name
+fn meta_default_title(meta: &crate::mercs3d_replay::ReplayMeta) -> String {
+    crate::mercs3d_replay::ReplayMeta { name: String::new(), ..meta.clone() }.title()
 }
 
 /// the save edited in place, the old one kept as MER_SAVE.dat.before-unlock-<seconds>; returns the backup

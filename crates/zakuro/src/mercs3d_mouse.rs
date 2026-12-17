@@ -217,6 +217,16 @@ const DEGREES_PER_COUNT: f32 = 0.1;
 /// how far the aim goes up and down, in degrees
 const AIM_PITCH_LIMIT: f32 = 70.0;
 
+/// a frame of mouse and keyboard play, for replays: the actions held and pressed (bits in Action::ALL's order), the
+/// mouse's movement
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MkFrame {
+    pub held: u32,
+    pub tapped: u32,
+    pub dx: f64,
+    pub dy: f64,
+}
+
 #[derive(Default)]
 pub struct MouseKeyboard {
     held: HashSet<Bind>,
@@ -277,6 +287,47 @@ impl MouseKeyboard {
     }
 
     /// stops it, the look given back
+    /// what this frame's play is, b4 it's used
+    pub fn snapshot(&self, settings: &MouseKeyboardSettings) -> MkFrame {
+        let mut frame = MkFrame { dx: self.motion.0, dy: self.motion.1, ..Default::default() };
+        for (i, action) in Action::ALL.into_iter().enumerate() {
+            let bind = settings.bind(action);
+            if self.held.contains(&bind) {
+                frame.held |= 1 << i;
+            }
+            if self.tapped.contains(&bind) {
+                frame.tapped |= 1 << i;
+            }
+        }
+        frame
+    }
+
+    /// a replay's frame of play in place of the player's own
+    pub fn restore(&mut self, frame: MkFrame, settings: &MouseKeyboardSettings) {
+        self.held.clear();
+        self.tapped.clear();
+        for (i, action) in Action::ALL.into_iter().enumerate() {
+            if frame.held & (1 << i) != 0 {
+                self.held.insert(settings.bind(action));
+            }
+            if frame.tapped & (1 << i) != 0 {
+                self.tapped.insert(settings.bind(action));
+            }
+        }
+        self.motion = (frame.dx, frame.dy);
+    }
+
+    /// what carries from frame to frame forgotten, so a recording and its playback start alike
+    pub fn reset_play(&mut self) {
+        self.look_pitch = 0.0;
+        self.was_aiming = false;
+        self.weapon_wanted = None;
+        self.tap = 0;
+        self.paused_here = false;
+        self.since_pause = 0;
+        self.start_taps = 0;
+    }
+
     pub fn stop(&mut self, system: &mut System) {
         if self.active {
             controls::set_look_angles(system, false, 0.0, 0.0);

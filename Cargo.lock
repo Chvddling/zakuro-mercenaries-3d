@@ -4649,6 +4649,7 @@ name = "zakuro"
 version = "0.2.33"
 dependencies = [
  "ab_glyph",
+ "chrono",
  "cpal",
  "egui",
  "egui-winit",

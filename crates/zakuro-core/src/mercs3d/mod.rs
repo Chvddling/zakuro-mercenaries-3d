@@ -170,6 +170,39 @@ pub fn screen(system: &mut crate::System) -> Screen {
     if paused { Screen::Other } else { Screen::Match }
 }
 
+/// what a match is: which mission on which stage, who plays it, how it stands
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MatchInfo {
+    /// mMissionID, ((level - 1) << 8) | (number - 1)
+    pub mission: u32,
+    /// the stage the minimap shows (stage_name_00 to 11 in the game's text)
+    pub stage: Option<u32>,
+    /// the player's class, uPl<name>
+    pub character: String,
+    pub score: u32,
+    pub kills: u32,
+    /// seconds left, and gone by
+    pub time_left: f32,
+    pub elapsed: f32,
+}
+
+/// the match being played, none outside one
+pub fn match_info(system: &mut crate::System) -> Option<MatchInfo> {
+    let mut mem = mem::Mem(system);
+    let mission = mem.ptr(S_MISSION)?;
+    let stage = cockpit_map(&mut mem).and_then(|(_, map, _)| mem.u32(map + 0x17C)).filter(|&stage| stage <= 15);
+    let character = local_player(&mut mem).and_then(|player| mem.class_name(player)).unwrap_or_default();
+    Some(MatchInfo {
+        mission: mem.u32(mission + 0x18)?,
+        stage,
+        character,
+        score: mem.u32(mission + 0x7C)?,
+        kills: mem.u32(mission + 0x74)?,
+        time_left: mem.f32(mission + 0x68)?,
+        elapsed: mem.f32(mission + 0x64)?,
+    })
+}
+
 /// a match's pause menu is up
 pub fn match_paused(system: &mut crate::System) -> bool {
     let mut mem = mem::Mem(system);

@@ -13,6 +13,7 @@ mod mercs3d;
 mod mercs3d_icons;
 mod mercs3d_icons_table;
 mod mercs3d_mouse;
+mod mercs3d_replay;
 mod microphone;
 mod present;
 mod pro_controller;
@@ -1478,7 +1479,15 @@ impl App {
                 mercs.spawn_input(&mut game.system, buttons);
             }
         }
-        let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing && !asking;
+        // a replay sets its own pace: faster, slower, flat out while seeking, stopped at its end
+        let pace = self.mercs.as_ref().and_then(mercs3d::Mercs::replay_pace);
+        let held = matches!(pace, Some(mercs3d_replay::Pace::Hold));
+        let seeking = matches!(pace, Some(mercs3d_replay::Pace::Seek));
+        let speed = match pace {
+            Some(mercs3d_replay::Pace::Speed(speed)) => speed,
+            _ => 1.0,
+        };
+        let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing && !asking && !held;
         // Tab or a controller's right trigger, or the right stick's click while ZR has the trigger, whichever no console button is on
         let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
         // Mercenaries 3D has R3 for Wesker's dash
@@ -1487,8 +1496,8 @@ impl App {
         let pad = self.focused || !self.options.focus_pad;
         // Mercenaries 3D's boot runs flat out while it's skipped to the main menu
         let skipping = self.mercs.as_ref().is_some_and(mercs3d::Mercs::skipping_intro);
-        let fast = playing && (skipping || self.fast_forward_key || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger))));
-        if fast {
+        let fast = playing && (skipping || seeking || speed > 1.0 || self.fast_forward_key || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger))));
+        if fast || (playing && speed < 1.0) {
             // the output waits out fast forward instead of running dry
             if let Some(audio) = &self.audio {
                 audio.hold();
@@ -1514,6 +1523,7 @@ impl App {
             audio.hold();
         }
 
+        let last_frame = self.next_frame;
         self.next_frame += FRAME_TIME;
         if fast {
             self.next_frame = match self.options.fast_forward.filter(|_| !skipping) {
@@ -1522,6 +1532,16 @@ impl App {
                 // nothing to wait for
                 None => Instant::now(),
             };
+        }
+        if playing && pace.is_some() && !self.fast_forward_key {
+            if seeking {
+                self.next_frame = Instant::now();
+            } else if speed > 1.0 {
+                // n frames in one frame's time, never more than a frame behind
+                self.next_frame = (last_frame + FRAME_TIME.div_f32(speed)).max(Instant::now() - FRAME_TIME);
+            } else if speed < 1.0 {
+                self.next_frame += FRAME_TIME.mul_f32(1.0 / speed - 1.0);
+            }
         }
         // behind the schedule, showing the frame would wait on the display, so it goes unshown, a few at most
         // a presenter that doesn't wait (mailbox mode) shows them all, a game that couldn't keep up showed a fifth of its frames
@@ -1796,6 +1816,9 @@ impl App {
         match loaded {
             Ok(()) => {
                 log::info!("loaded the state from {}", path.display());
+                if let Some(mercs) = &mut self.mercs {
+                    mercs.state_loaded();
+                }
                 self.menus.toast = Some((format!("Loaded slot {slot}"), Instant::now()));
                 self.menus.menu_open = false;
                 // the overlay's line was about the memory b4, the next frame gives the one about the state
@@ -1899,6 +1922,14 @@ impl App {
                 mercs3d::Request::Step => self.step_once = true,
                 mercs3d::Request::Toast(text) => self.menus.toast = Some((text, Instant::now())),
                 mercs3d::Request::Reset => actions.push(Action::Reset),
+                mercs3d::Request::StateChanged => {
+                    self.overlay_corner = None;
+                    self.paused = false;
+                    if let Some(audio) = &self.audio {
+                        audio.clear();
+                    }
+                    self.next_frame = Instant::now();
+                }
             }
         }
         for action in actions {

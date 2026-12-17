@@ -362,6 +362,9 @@ fn main() {
                     println!("frame {frame} chose point {choice}");
                 }
             }
+            if std::env::var_os("ZAKURO_MERCS_INFO").is_some() {
+                println!("frame {frame} {:?} screen {:?} paused {}", zakuro_core::mercs3d::match_info(&mut system), zakuro_core::mercs3d::screen(&mut system), zakuro_core::mercs3d::match_paused(&mut system));
+            }
             if let Ok(spec) = std::env::var("ZAKURO_MERCS_MEMBERS") {
                 for item in spec.split(',') {
                     let (object, size) = item.split_once(':').unwrap_or((item, "2000"));
@@ -388,6 +391,16 @@ fn main() {
                         if u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) == vt { found = 0x0800_0000 + i as u32 * 4; break; }
                     }
                     found
+                } else if let Some(pointer) = parts[0].strip_prefix('*') {
+                    // *8D58D4 the object a global points to, *8D58D4+3828 one hop further
+                    let mut object = 0u32;
+                    for (i, hop) in pointer.split('+').enumerate() {
+                        let at = if i == 0 { u32::from_str_radix(hop, 16).unwrap_or(0) } else { object + u32::from_str_radix(hop, 16).unwrap_or(0) };
+                        let mut word = [0u8; 4];
+                        system.memory.read_bytes(at, &mut word);
+                        object = u32::from_le_bytes(word);
+                    }
+                    object
                 } else if parts[0] == "pl" {
                     zakuro_core::mercs3d::player_object(&mut system).unwrap_or(0)
                 } else if parts[0] == "big" {
